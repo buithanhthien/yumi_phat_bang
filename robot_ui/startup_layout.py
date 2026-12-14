@@ -45,6 +45,7 @@ from new_map_layout import NewMapUI
 from load_map_dialog import LoadMapDialog
 from mapping_process import MappingProcess, stop_previous_yumi_nav2
 from robot_eyes import RobotEyes
+from yumi_connection_dialog_full_duplex import YumiConnectionDialog
 
 class RobotUI(QMainWindow):
     def __init__(self):
@@ -73,6 +74,7 @@ class RobotUI(QMainWindow):
         self._map_loader = self._ros_node.create_client(LoadMap, SETTINGS['load_map_service'])
         self._map_query = None
         self._map_loading = False
+        self._yumi_connection_dialog = None
         self._map_query_time = 0.0
         self._map_parameter_path = None
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
@@ -128,6 +130,7 @@ class RobotUI(QMainWindow):
         menu.addWidget(title)
         for text, icon, callback in [('Địa điểm và lộ trình','waypoints',self.open_destination_dialog),
                 ('Tải bản đồ','load_map',self.load_map), ('Tạo bản đồ','new_map',self.start_new_map),
+                ('Giao tiếp với Yumi','wifi',self.open_yumi_connection),
                 ('Bật Nav2 và RViz','nav2',self.start_nav2),
                 ('Tắt Nav2 và RViz','nav2',self.stop_nav2)]:
             button = QPushButton(text)
@@ -193,6 +196,7 @@ class RobotUI(QMainWindow):
                 or bool(self._arbiter and (self._arbiter.get('navigation_busy')
                                            or self._arbiter.get('emergency_stop')))
                 or QApplication.activeModalWidget() is not None
+                or bool(self._yumi_connection_dialog and self._yumi_connection_dialog.isVisible())
                 or bool(mapping and (mapping.isVisible() or mapping.mapping_process is not None)))
 
     def _enter_idle(self):
@@ -414,6 +418,9 @@ class RobotUI(QMainWindow):
             self._closing = False
             event.ignore()
             return
+        if self._yumi_connection_dialog is not None:
+            self._yumi_connection_dialog.disconnect()
+            self._yumi_connection_dialog.close()
         self._conversation.shutdown()
         for timer in (self._ros_spin_timer, self.status_timer, self._idle_timer, self.clock_timer):
             timer.stop()
@@ -558,6 +565,13 @@ class RobotUI(QMainWindow):
                 f"Lỗi đọc waypoints.json: {e}"
             )
             return {}
+
+    def open_yumi_connection(self):
+        if self._yumi_connection_dialog is None:
+            self._yumi_connection_dialog = YumiConnectionDialog(self)
+        self._yumi_connection_dialog.show()
+        self._yumi_connection_dialog.raise_()
+        self._yumi_connection_dialog.activateWindow()
 
     def start_new_map(self):
         if self._map_loading or (self._nav_process is not None and self._nav_process.poll() is None) or self._nav_client.server_is_ready():
