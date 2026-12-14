@@ -1,0 +1,7 @@
+# Reusing the same ID acknowledges the original mission without starting again.
+string request_id
+---
+bool accepted
+string mission_id
+string state
+string message

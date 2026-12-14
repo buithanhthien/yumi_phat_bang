@@ -1,5 +1,6 @@
 """The sole robot velocity output. Inputs use /cmd_vel_sources/<source>."""
 import json
+import time
 
 import rclpy
 from rclpy.node import Node
@@ -22,6 +23,9 @@ class VelocityArbiter(Node):
         if len(set(priorities.values())) != len(priorities) or any(not 0 < t <= 2 for t in timeouts.values()):
             raise ValueError('Arbiter priorities must be unique; timeouts must be in (0, 2].')
         self.core = VelocityArbiterCore(priorities, timeouts)
+        # Bounded exploration arms this hold; a stale hold blocks motion.
+        self.mapping_hold = False
+        self.mapping_hold_at = None
         self.output_pub = self.create_publisher(Twist, '/cmd_vel', 1)
         self.state_pub = self.create_publisher(String, '/velocity_arbiter/state', 1)
         for source in PRIORITIES:
@@ -40,6 +44,7 @@ class VelocityArbiter(Node):
         self.create_subscription(Bool, '/velocity_arbiter/emergency_stop', self._emergency, 1)
         self.create_subscription(Empty, '/velocity_arbiter/exploration_heartbeat',
                                  lambda _: self.core.exploration_heartbeat(), 1)
+        self.create_subscription(Bool, '/velocity_arbiter/mapping_hold', self._mapping_hold, 1)
         # A paused /clock must not pause a command-loss watchdog.
         self.create_timer(0.05, self._tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
@@ -77,16 +82,34 @@ class VelocityArbiter(Node):
         self.core.set_emergency_stop(msg.data)
         self._tick()
 
+    def _held(self):
+        return self.mapping_hold_at is not None and (
+            self.mapping_hold or time.monotonic() - self.mapping_hold_at > 0.75)
+
+    def _mapping_hold(self, msg):
+        if self.mapping_hold_at is None or self._held() != msg.data:
+            # Discard commands accumulated before a hold or its release.
+            self.core.clear()
+        self.mapping_hold = msg.data
+        self.mapping_hold_at = time.monotonic()
+        self._tick()
+
     def _tick(self):
         self._health()
         velocity = self.core.next_output()
+        held = self._held()
+        # Zero an active command while held; keep silence silent so the
+        # STM32 PS2 takeover still works after a mapping session ends.
+        if held and velocity is not None:
+            velocity = (0.0, 0.0)
         if velocity is not None:
             msg = Twist()
             msg.linear.x, msg.angular.z = velocity
             self.output_pub.publish(msg)
         state = String()
         state.data = json.dumps({'owner': self.core.owner, 'ui_granted': self.core.ui_granted,
-                                 'healthy': self.core.healthy, 'navigation_busy': self.core.navigation_busy, 'emergency_stop': self.core.emergency_stop})
+                                 'healthy': self.core.healthy, 'navigation_busy': self.core.navigation_busy, 'emergency_stop': self.core.emergency_stop,
+                                 'mapping_hold': held, 'mapping_hold_armed': self.mapping_hold_at is not None})
         self.state_pub.publish(state)
 
 
