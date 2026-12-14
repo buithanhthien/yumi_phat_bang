@@ -678,7 +678,7 @@ class RobotUI(QMainWindow):
     def _resolve_conversation_destination(self, kind, name, map_name):
         waypoints, _ = load_waypoint_file(self._waypoints_file)
         if kind == 'waypoint':
-            candidates = {name, re.sub(r'^(?:phong|dia diem|waypoint)\s+', '', name)}
+            candidates = {name, re.sub(r'^(?:phong|dia diem|diem|waypoint)\s+', '', name)}
             matches = [
                 (item['display_name'], [key])
                 for key, item in waypoints.items()

@@ -142,7 +142,7 @@ def is_blocked_adult_filmography_request(
     )
 
 
-POLICY_WARNING = 'Xin vui lòng giữ nội dung trao đổi phù hợp với buổi lễ.'
+POLICY_WARNING = 'Xin vui lòng giữ nội dung trao đổi lịch sự và phù hợp.'
 POLICY_MARKER = 'YUMI_POLICY_WARNING'
 
 # Match whole words and explicit phrases. Keep ambiguous Vietnamese words
