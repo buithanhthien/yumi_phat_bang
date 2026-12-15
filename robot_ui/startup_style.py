@@ -65,6 +65,12 @@ QWidget#startup-root QWidget#voice-panel QLabel { color: white; }
 QWidget#startup-root QPushButton#voice-btn:checked { background: %(yellow)s; color: %(blue)s; border-color: %(yellow)s; }
 QWidget#startup-root QPushButton#voice-btn:pressed { background: #ffe293; color: %(blue)s; }
 QWidget#startup-root QLabel#clock { background: white; border: 1px solid %(line)s; border-radius: 8px; padding: 12px; }
+QWidget#startup-root QWidget#view-switch { background: %(surface)s; border: 1px solid %(line)s; border-radius: 10px; }
+QWidget#startup-root QPushButton#switch-btn { min-height: 36px; padding: 0 18px; border: none; border-radius: 7px; background: transparent; color: %(muted)s; font-size: 14px; font-weight: 600; }
+QWidget#startup-root QPushButton#switch-btn:hover { background: %(blue_tint)s; color: %(blue)s; }
+QWidget#startup-root QPushButton#switch-btn:checked { background: %(blue)s; color: white; }
+QWidget#startup-root QWidget#rviz-placeholder { background: %(surface)s; border: 1px solid %(line)s; border-radius: 16px; }
+QWidget#startup-root QLabel#rviz-placeholder-label { color: %(muted)s; font-size: 24px; font-weight: 700; }
 """ % PALETTE
 
 TEXT = dict(checking='Đang kiểm tra', online='Hoạt động', offline='Mất kết nối',
