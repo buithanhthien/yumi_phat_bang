@@ -71,18 +71,36 @@ def normalize_name(text):
 
 def parse_command(text):
     text = normalize_name(text).strip(' ,.!?')
-    text = re.sub(r'^(?:(?:yumi oi|yumi|hay|vui long)(?:\s*[:,]\s*|\s+))+', '', text)
+    text = re.sub(
+        r'^(?:(?:yumi oi|yumi|robot oi|robot|ban oi|ban|hay|vui long|lam on|'
+        r'giup toi|ho toi|dum toi|gium toi)(?:\s*[:,]\s*|\s+))+',
+        '',
+        text,
+    )
+    text = re.sub(
+        r'(?<=\S)(?:\s+(?:giup toi|ho toi|dum toi|gium toi|di|nhe|nha|a|ngay|voi))+$',
+        '',
+        text,
+    )
     if re.fullmatch(r'(?:dung|ngung)(?: lai| robot| lai ngay| ngay)?', text):
         return 'stop', ''
     match = re.fullmatch(r'(?:chay|bat dau|thuc hien)\s+lo trinh\s+(.+)', text)
     if match:
         return 'route', match[1]
-    match = re.fullmatch(r'(?:di\s+(?:den|toi)|den)\s+(.+)', text)
+    nav_verbs = (
+        r'(?:'
+        r'(?:di|chay|di chuyen)\s+(?:den|toi|ve|lai|qua)'
+        r'|(?:quay|tro)\s+(?:ve|lai)'
+        r'|(?:dan|dua)(?:\s+(?:toi|minh|em|anh|chi))?\s+(?:den|toi|ve|qua)'
+        r'|den|toi|ve|qua'
+        r')(?:\s+cho)?'
+    )
+    match = re.fullmatch(nav_verbs + r'\s+(.+)', text)
     if match:
         name = match[1]
         digits = {'khong': '0', 'mot': '1', 'hai': '2', 'ba': '3', 'bon': '4',
                   'nam': '5', 'sau': '6', 'bay': '7', 'tam': '8', 'chin': '9'}
-        room = re.fullmatch(r'(?:(?:phong|dia diem|diem|waypoint)\s+)?(?:x|ich)\s*(.+)', name)
+        room = re.fullmatch(r'(?:(?:phong|dia diem|diem|so|vi tri|nut|waypoint)\s+)*(?:x|ich)\s*(.+)', name)
         if room:
             parts = re.split(r'\s*(?:\.|cham)\s*', room[1])
             parts = [digits.get(part, part) for part in parts]

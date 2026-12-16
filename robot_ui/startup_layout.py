@@ -15,8 +15,8 @@ import subprocess
 import sys
 import html
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
-    QHBoxLayout, QPushButton, QLabel, QTextEdit, QStackedWidget)
-from PyQt6.QtCore import QEvent, QTimer, Qt, QSize
+    QHBoxLayout, QGridLayout, QPushButton, QLabel, QTextEdit)
+from PyQt6.QtCore import QTimer, Qt, QSize
 from PyQt6.QtGui import QFont
 import rclpy
 from rclpy.node import Node
@@ -44,8 +44,14 @@ from ui_utils import confirm_dialog, setup_clock_timer, warning_dialog
 from new_map_layout import NewMapUI
 from load_map_dialog import LoadMapDialog
 from mapping_process import MappingProcess, stop_previous_yumi_nav2
-from robot_eyes import RobotEyes
 from yumi_connection_dialog_full_duplex import YumiConnectionDialog
+
+QUICK_SLOT_WORDS = {
+    1: 'một', 2: 'hai', 3: 'ba', 4: 'bốn', 5: 'năm',
+    6: 'sáu', 7: 'bảy', 8: 'tám', 9: 'chín', 10: 'mười',
+}
+QUICK_SLOT_WORD_TO_NUM = {normalize_name(word): str(slot) for slot, word in QUICK_SLOT_WORDS.items()}
+
 
 class RobotUI(QMainWindow):
     def __init__(self):
@@ -75,6 +81,8 @@ class RobotUI(QMainWindow):
         self._map_query = None
         self._map_loading = False
         self._yumi_connection_dialog = None
+        self._selected_quick_slot = None
+        self._quick_slot_buttons = {}
         self._map_query_time = 0.0
         self._map_parameter_path = None
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
@@ -85,13 +93,6 @@ class RobotUI(QMainWindow):
             self._ros_node.create_subscription(LaserScan, SETTINGS[key], lambda msg, side=side: self._lidar_callback(side), qos_profile_sensor_data)
         self._ros_node.create_subscription(String, SETTINGS['arbiter_state_topic'], self._arbiter_callback, 1)
         self.init_ui()
-        self._idle_timer = QTimer(self)
-        self._idle_timer.setSingleShot(True)
-        self._idle_timer.setInterval(10_000)
-        self._idle_timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._idle_timer.timeout.connect(self._enter_idle)
-        QApplication.instance().installEventFilter(self)
-        self._idle_timer.start()
         self._ros_spin_timer = QTimer(self)
         self._ros_spin_timer.timeout.connect(self._spin)
         self._ros_spin_timer.start(30)
@@ -107,18 +108,12 @@ class RobotUI(QMainWindow):
         self.setStyleSheet(DIALOG_STYLE + STARTUP_STYLESHEET)
         central = QWidget()
         central.setObjectName('startup-root')
-        self._dashboard = central
-        self._display = QStackedWidget()
-        self.setCentralWidget(self._display)
-        self._display.addWidget(self._dashboard)
-        self._eyes = RobotEyes()
-        self._eyes.setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
-        self._display.addWidget(self._eyes)
+        self.setCentralWidget(central)
         layout = QHBoxLayout(central)
         layout.setContentsMargins(0,0,0,0)
         sidebar = self._sidebar = QWidget()
         sidebar.setObjectName('left-panel')
-        sidebar.setFixedWidth(224)
+        sidebar.setFixedWidth(268)
         menu = QVBoxLayout(sidebar)
         menu.setContentsMargins(16,20,16,16)
         brand = QLabel('ROBOT')
@@ -181,7 +176,6 @@ class RobotUI(QMainWindow):
         self.navigation_label = QLabel('Điều hướng: chưa khởi động')
         body.addWidget(self.navigation_label)
         self._conversation = ConversationPanel(self._handle_conversation_command, self)
-        self._conversation.activity_changed.connect(self._return_to_dashboard)
         body.addWidget(self._conversation, 1)
         self.log_box = QTextEdit()
         self.log_box.setReadOnly(True)
@@ -189,42 +183,203 @@ class RobotUI(QMainWindow):
         self.log_box.document().setMaximumBlockCount(250)
         body.addWidget(self.log_box)
         layout.addWidget(right,1)
+        layout.addWidget(self._build_quick_access_panel())
+        self._refresh_quick_slots()
 
-    def _idle_blocked(self):
-        mapping = getattr(self, '_new_map_dialog', None)
-        return (not self.isVisible() or self._conversation.busy or self._stop_requested or self._navigation_busy()
-                or bool(self._arbiter and (self._arbiter.get('navigation_busy')
-                                           or self._arbiter.get('emergency_stop')))
-                or QApplication.activeModalWidget() is not None
-                or bool(self._yumi_connection_dialog and self._yumi_connection_dialog.isVisible())
-                or bool(mapping and (mapping.isVisible() or mapping.mapping_process is not None)))
+    def _build_quick_access_panel(self):
+        panel = QWidget()
+        panel.setObjectName('quick-panel')
+        panel.setFixedWidth(324)
+        col = QVBoxLayout(panel)
+        col.setContentsMargins(16, 20, 16, 16)
+        col.setSpacing(12)
 
-    def _enter_idle(self):
-        if self._closing or self._closed:
+        title = QLabel('Điểm nhanh')
+        title.setObjectName('quick-title')
+        col.addWidget(title)
+
+        self._quick_status_label = QLabel('Chọn một số (1–10) để thao tác.')
+        self._quick_status_label.setObjectName('quick-status')
+        self._quick_status_label.setWordWrap(True)
+        col.addWidget(self._quick_status_label)
+
+        legend = QHBoxLayout()
+        legend.setSpacing(6)
+        for text, obj_name in (('Trống', 'quick-legend-empty'),
+                               ('Đã lưu', 'quick-legend-saved'),
+                               ('Đang chọn', 'quick-legend-selected')):
+            chip = QLabel(text)
+            chip.setObjectName(obj_name)
+            chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            legend.addWidget(chip, 1)
+        col.addLayout(legend)
+
+        grid = QGridLayout()
+        grid.setSpacing(10)
+        self._quick_slot_buttons = {}
+        for slot in range(1, 11):
+            btn = QPushButton(str(slot))
+            btn.setObjectName('quick-slot-btn')
+            btn.setProperty('saved', 'false')
+            btn.setProperty('selected', 'false')
+            btn.clicked.connect(lambda _=False, s=slot: self._select_quick_slot(s))
+            grid.addWidget(btn, (slot - 1) // 2, (slot - 1) % 2)
+            self._quick_slot_buttons[slot] = btn
+        col.addLayout(grid)
+
+        col.addStretch(1)
+
+        action_row = QHBoxLayout()
+        action_row.setSpacing(8)
+        self._quick_save_btn = QPushButton('Lưu')
+        self._quick_save_btn.setObjectName('quick-save-btn')
+        self._quick_save_btn.clicked.connect(self._save_quick_slot)
+        self._quick_delete_btn = QPushButton('Xóa')
+        self._quick_delete_btn.setObjectName('quick-delete-btn')
+        self._quick_delete_btn.clicked.connect(self._delete_quick_slot)
+        action_row.addWidget(self._quick_save_btn, 1)
+        action_row.addWidget(self._quick_delete_btn, 1)
+        col.addLayout(action_row)
+
+        self._quick_run_btn = QPushButton('Chạy')
+        self._quick_run_btn.setObjectName('quick-run-btn')
+        self._quick_run_btn.clicked.connect(self._run_quick_slot)
+        col.addWidget(self._quick_run_btn)
+        return panel
+
+    @staticmethod
+    def _quick_slot_key(slot, map_name):
+        return f'quick:{map_name}:{slot}'
+
+    @staticmethod
+    def _quick_slot_aliases(slot):
+        word = QUICK_SLOT_WORDS[slot]
+        return [
+            str(slot), word,
+            f'số {slot}', f'số {word}',
+            f'điểm {slot}', f'điểm {word}',
+            f'vị trí {slot}', f'vị trí {word}',
+            f'nút {slot}', f'nút {word}',
+        ]
+
+    def _find_quick_slot_key(self, waypoints, slot, map_name):
+        if not map_name:
+            return None
+        preferred = self._quick_slot_key(slot, map_name)
+        if preferred in waypoints and waypoints[preferred].get('map_name') == map_name:
+            return preferred
+        for key, item in waypoints.items():
+            if item.get('map_name') == map_name and item.get('quick_slot') == slot:
+                return key
+        return None
+
+    def _select_quick_slot(self, slot):
+        self._selected_quick_slot = slot
+        self._refresh_quick_slots()
+
+    def _refresh_quick_slots(self, reload_disk=False):
+        if not self._quick_slot_buttons:
             return
-        if self._idle_blocked():
-            self._idle_timer.start()
+        if reload_disk:
+            try:
+                self._waypoints, _ = load_waypoint_file(self._waypoints_file)
+            except Exception as exc:
+                self.log(f'Lỗi đọc waypoints.json: {exc}')
+        current_map = get_current_map_name()
+        for slot, btn in self._quick_slot_buttons.items():
+            saved = 'true' if self._find_quick_slot_key(self._waypoints, slot, current_map) else 'false'
+            selected = 'true' if self._selected_quick_slot == slot else 'false'
+            changed = False
+            if btn.property('saved') != saved:
+                btn.setProperty('saved', saved)
+                changed = True
+            if btn.property('selected') != selected:
+                btn.setProperty('selected', selected)
+                changed = True
+            if changed:
+                repolish(btn)
+        if self._selected_quick_slot is None:
+            self._quick_status_label.setText('Chọn một số (1–10) để thao tác.')
+        else:
+            slot = self._selected_quick_slot
+            has_pose = self._find_quick_slot_key(self._waypoints, slot, current_map) is not None
+            state_text = 'Đã lưu' if has_pose else 'Trống'
+            self._quick_status_label.setText(f'Đang chọn: Điểm {slot} ({state_text})')
+
+    def _save_quick_slot(self):
+        slot = self._selected_quick_slot
+        if slot is None:
+            warning_dialog(self, 'Chưa chọn vị trí', 'Hãy chọn một nút từ 1 đến 10 trước khi lưu.')
             return
-        self._display.setCurrentWidget(self._eyes)
+        current_map = get_current_map_name()
+        if not current_map:
+            warning_dialog(self, 'Chưa có bản đồ', 'Hãy tải bản đồ trước khi lưu điểm nhanh.')
+            return
+        try:
+            data, snapshot = load_waypoint_file(self._waypoints_file)
+        except (OSError, ValueError, UnicodeError) as exc:
+            warning_dialog(self, 'Không thể đọc dữ liệu', str(exc))
+            return
+        if self._find_quick_slot_key(data, slot, current_map) is not None:
+            warning_dialog(
+                self, 'Vị trí đã có địa chỉ',
+                f'Điểm {slot} đã được lưu địa chỉ. Hãy xóa địa chỉ cũ trước khi lưu mới.'
+            )
+            self._waypoints = data
+            self._refresh_quick_slots()
+            return
+        if self._latest_pose is None:
+            warning_dialog(
+                self, 'Chưa có vị trí',
+                'Robot chưa có vị trí AMCL. Hãy định vị robot trước khi lưu điểm nhanh.'
+            )
+            return
+        pose = self._latest_pose
+        key = self._quick_slot_key(slot, current_map)
+        data[key] = {
+            'id': str(uuid.uuid4()),
+            'display_name': f'Điểm {slot}',
+            'aliases': self._quick_slot_aliases(slot),
+            'quick_slot': slot,
+            'deletable': True,
+            'map_name': current_map,
+            'x': pose.position.x, 'y': pose.position.y, 'z': pose.position.z,
+            'qx': pose.orientation.x, 'qy': pose.orientation.y,
+            'qz': pose.orientation.z, 'qw': pose.orientation.w,
+        }
+        try:
+            self._waypoints, _ = save_waypoint_file(self._waypoints_file, data, snapshot)
+        except (OSError, ValueError, UnicodeError) as exc:
+            warning_dialog(self, 'Không thể lưu điểm nhanh', str(exc))
+            return
+        self._refresh_quick_slots()
+        self.log(f'Đã lưu vị trí hiện tại vào Điểm {slot}.')
 
-    def _return_to_dashboard(self):
-        self._display.setCurrentWidget(self._dashboard)
-        self._idle_timer.start()
+    def _delete_quick_slot(self):
+        slot = self._selected_quick_slot
+        if slot is None:
+            warning_dialog(self, 'Chưa chọn vị trí', 'Hãy chọn một nút từ 1 đến 10 trước khi xóa.')
+            return
+        self._refresh_quick_slots(reload_disk=True)
+        key = self._find_quick_slot_key(self._waypoints, slot, get_current_map_name())
+        if key is None:
+            warning_dialog(self, 'Vị trí đang trống', f'Điểm {slot} chưa có địa chỉ để xóa.')
+            return
+        if self.delete_waypoint(key):
+            self._refresh_quick_slots()
+            self.log(f'Đã xóa địa chỉ ở Điểm {slot}.')
 
-    def eventFilter(self, watched, event):
-        if self._closing or self._closed:
-            return super().eventFilter(watched, event)
-        wake_events = (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick,
-                       QEvent.Type.Wheel, QEvent.Type.KeyPress, QEvent.Type.TouchBegin)
-        if event.type() in wake_events:
-            if self._display.currentWidget() is self._eyes:
-                self._return_to_dashboard()
-                # Consume the wake event so it cannot activate dashboard controls.
-                event.accept()
-                return True
-            else:
-                self._idle_timer.start()
-        return super().eventFilter(watched, event)
+    def _run_quick_slot(self):
+        slot = self._selected_quick_slot
+        if slot is None:
+            warning_dialog(self, 'Chưa chọn vị trí', 'Hãy chọn một nút từ 1 đến 10 trước khi chạy.')
+            return
+        self._refresh_quick_slots(reload_disk=True)
+        key = self._find_quick_slot_key(self._waypoints, slot, get_current_map_name())
+        if key is None:
+            warning_dialog(self, 'Vị trí đang trống', f'Điểm {slot} chưa có địa chỉ. Hãy lưu trước khi chạy.')
+            return
+        self._run_waypoint_sequence([key])
 
     def _spin(self):
         if self._closing or self._closed or not rclpy.ok():
@@ -256,7 +411,6 @@ class RobotUI(QMainWindow):
             pass
 
     def stop_robot(self):
-        self._return_to_dashboard()
         self._stop_requested = True
         self._cancel_nav2_goals()
         self.navigation_label.setText('Đã yêu cầu hủy hành trình Nav2; PS2 được giữ nguyên.')
@@ -422,9 +576,8 @@ class RobotUI(QMainWindow):
             self._yumi_connection_dialog.disconnect()
             self._yumi_connection_dialog.close()
         self._conversation.shutdown()
-        for timer in (self._ros_spin_timer, self.status_timer, self._idle_timer, self.clock_timer):
+        for timer in (self._ros_spin_timer, self.status_timer, self.clock_timer):
             timer.stop()
-        QApplication.instance().removeEventFilter(self)
         self._closed = True
         self._ros_node.destroy_node()
         event.accept()
@@ -491,8 +644,6 @@ class RobotUI(QMainWindow):
     def update_status(self):
         if self._closing or self._closed or not rclpy.ok():
             return
-        if self._idle_blocked():
-            self._return_to_dashboard()
         now = time.monotonic()
         self._sync_active_map(now)
         ready = self._nav_client.server_is_ready()
@@ -604,6 +755,7 @@ class RobotUI(QMainWindow):
                 self._map_parameter_path = path
                 map_utils.ACTIVE_MAP_PATH = path
                 self._latest_pose = None
+                self._refresh_quick_slots(reload_disk=True)
                 self.log('Bản đồ Nav2 đang dùng: ' + path)
         except Exception as exc:
             self.log('Chưa đọc được bản đồ Nav2: ' + str(exc))
@@ -636,6 +788,7 @@ class RobotUI(QMainWindow):
         elif update_map_files(name, self.log):
             map_utils.ACTIVE_MAP_PATH = None
             self._latest_pose = None
+            self._refresh_quick_slots(reload_disk=True)
 
     def _map_loaded(self, future, name):
         self._map_loading = False
@@ -647,6 +800,7 @@ class RobotUI(QMainWindow):
             map_utils.ACTIVE_MAP_PATH = str(map_utils.MAPS_DIRECTORY / (name + '.yaml'))
             update_map_files(name, self.log)
             self._latest_pose = None
+            self._refresh_quick_slots(reload_disk=True)
             self.log('Đã thay bản đồ Nav2. Hãy đặt lại vị trí ban đầu trong RViz.')
         except Exception as exc:
             self.log('Không xác nhận được tải bản đồ: ' + str(exc))
@@ -678,7 +832,10 @@ class RobotUI(QMainWindow):
     def _resolve_conversation_destination(self, kind, name, map_name):
         waypoints, _ = load_waypoint_file(self._waypoints_file)
         if kind == 'waypoint':
-            candidates = {name, re.sub(r'^(?:phong|dia diem|diem|waypoint)\s+', '', name)}
+            stripped = re.sub(r'^(?:phong|dia diem|diem|so|vi tri|nut|waypoint)\s+', '', name)
+            candidates = {name, stripped}
+            if stripped in QUICK_SLOT_WORD_TO_NUM:
+                candidates.add(QUICK_SLOT_WORD_TO_NUM[stripped])
             matches = [
                 (item['display_name'], [key])
                 for key, item in waypoints.items()
@@ -1118,10 +1275,12 @@ class RobotUI(QMainWindow):
             refs = route_references(UI_DIRECTORY / 'multi_waypoints.json', key, data[key])
             if refs:
                 raise ValueError('Địa điểm đang được sử dụng trong lộ trình: ' + ', '.join(refs))
-            if not confirm_dialog(self, 'Xác nhận xóa', f'Xóa địa điểm {key}?'):
+            label = data[key].get('display_name', key)
+            if not confirm_dialog(self, 'Xác nhận xóa', f'Xóa địa điểm {label}?'):
                 return False
             del data[key]
             self._waypoints, _ = save_waypoint_file(self._waypoints_file, data, snapshot)
+            self._refresh_quick_slots()
             return True
         except (OSError, ValueError, KeyError) as exc:
             warning_dialog(self, 'Không thể xóa', str(exc))
@@ -1131,7 +1290,7 @@ if __name__ == '__main__':
     # Let Qt close ROS entities before shutting down the ROS context on SIGINT.
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     app = QApplication(sys.argv)
-    app.setFont(QFont('Fira Sans',12))
+    app.setFont(QFont('Fira Sans', 15))
     window = RobotUI()
     signal.signal(signal.SIGINT, lambda *_: window.close())
     signal.signal(signal.SIGTERM, lambda *_: window.close())

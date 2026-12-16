@@ -51,8 +51,7 @@ Bài thử dùng Qt offscreen nên bỏ cửa sổ RViz và không gửi mục t
 
 Khung chat trên màn hình chính nhận văn bản hoặc giọng nói. Bấm **Mic** để
 thu, rồi bấm **Gửi giọng nói** để gửi. Phiên thu tự kết thúc sau tối đa 60 giây.
-Robot tự đọc câu trả lời. RobotEyes đếm lại 10 giây sau khi phiên hội thoại
-hoàn tất, theo các điều kiện chờ hiện có.
+Robot tự đọc câu trả lời.
 
 Ví dụ lệnh: `Đi tới phòng X5.4`, `Chạy lộ trình tuần tra`, `Dừng lại`.
 Waypoint và lộ trình phải thuộc bản đồ đang dùng. Xác nhận đích trên màn hình
