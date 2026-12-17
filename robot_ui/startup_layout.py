@@ -46,7 +46,7 @@ from ui_utils import confirm_dialog, setup_clock_timer, warning_dialog
 from new_map_layout import NewMapUI
 from load_map_dialog import LoadMapDialog
 from mapping_process import MappingProcess, stop_previous_yumi_nav2
-from yumi_connection_dialog_full_duplex import YumiConnectionDialog
+from yumi_connection_dialog_full_duplex import YumiConnectionDialog, YUMI_ACTIONS
 from rviz_minimize import RvizMinimizeWidget, RvizConfig
 
 QUICK_SLOT_WORDS = {
@@ -83,6 +83,9 @@ class RobotUI(QMainWindow):
         self._map_query = None
         self._map_loading = False
         self._yumi_connection_dialog = None
+        self._mission_steps = []
+        self._active_mission_step = None
+        self._mission_generation = 0
         self._selected_quick_slot = None
         self._quick_slot_buttons = {}
         self._map_query_time = 0.0
@@ -202,7 +205,11 @@ class RobotUI(QMainWindow):
         body.addLayout(nav_bar)
 
         self._main_stack = QStackedWidget()
-        self._conversation = ConversationPanel(self._handle_conversation_command, self)
+        self._conversation = ConversationPanel(
+            self._handle_conversation_command,
+            self,
+            context_provider=self._conversation_context,
+        )
         self._main_stack.addWidget(self._conversation)
 
         self._rviz_stack = QStackedWidget()
@@ -491,6 +498,7 @@ class RobotUI(QMainWindow):
 
     def stop_robot(self):
         self._stop_requested = True
+        self._abort_mission('Đã yêu cầu dừng robot.', cancel_nav=False)
         self._cancel_nav2_goals()
         self.navigation_label.setText('Đã yêu cầu hủy hành trình Nav2; PS2 được giữ nguyên.')
 
@@ -521,6 +529,7 @@ class RobotUI(QMainWindow):
             self.log(f'Lỗi yêu cầu hủy các mục tiêu Nav2: {exc}')
 
     def stop_nav2(self):
+        self._abort_mission('Đã yêu cầu tắt Nav2.', cancel_nav=False)
         if self._nav_process is None and self._rviz_process is None:
             if self._navigation_busy() or (self._arbiter and self._arbiter.get('navigation_busy')):
                 self._cancel_nav2_goals()
@@ -820,12 +829,21 @@ class RobotUI(QMainWindow):
             )
             return {}
 
-    def open_yumi_connection(self):
+    def _ensure_yumi_dialog(self):
         if self._yumi_connection_dialog is None:
-            self._yumi_connection_dialog = YumiConnectionDialog(self)
-        self._yumi_connection_dialog.show()
-        self._yumi_connection_dialog.raise_()
-        self._yumi_connection_dialog.activateWindow()
+            dialog = YumiConnectionDialog(self)
+            dialog.job_started.connect(self._on_yumi_job_started)
+            dialog.job_done.connect(self._on_yumi_job_done)
+            dialog.job_error.connect(self._on_yumi_job_error)
+            dialog.connection_lost.connect(self._on_yumi_connection_lost)
+            self._yumi_connection_dialog = dialog
+        return self._yumi_connection_dialog
+
+    def open_yumi_connection(self):
+        dialog = self._ensure_yumi_dialog()
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def start_new_map(self):
         if self._map_loading or (self._nav_process is not None and self._nav_process.poll() is None) or self._nav_client.server_is_ready():
@@ -932,13 +950,55 @@ class RobotUI(QMainWindow):
             self._waypoints = self._load_waypoints()
             NewPathDialog(self._waypoints, current_map, path, self).exec()
 
+    def _conversation_context(self):
+        map_name = get_current_map_name()
+        waypoints_info = []
+        routes_info = []
+        try:
+            waypoints, _ = load_waypoint_file(self._waypoints_file)
+            for key, item in waypoints.items():
+                if item.get('map_name') == map_name:
+                    waypoints_info.append({
+                        'name': item.get('display_name', key),
+                        'aliases': list(item.get('aliases', [])),
+                    })
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        try:
+            routes_path = UI_DIRECTORY / 'multi_waypoints.json'
+            routes = json.loads(routes_path.read_text(encoding='utf-8'))
+            if isinstance(routes, dict):
+                routes_info = [
+                    label for label, route in routes.items()
+                    if isinstance(route, dict) and route.get('map_name') == map_name
+                ]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return {
+            'map_name': map_name,
+            'waypoints': waypoints_info,
+            'routes': routes_info,
+            'yumi_actions': dict(YUMI_ACTIONS),
+        }
+
     def _resolve_conversation_destination(self, kind, name, map_name):
         waypoints, _ = load_waypoint_file(self._waypoints_file)
+        norm = normalize_name(str(name or '')).strip(' ,.!?')
+        if not norm:
+            return None
         if kind == 'waypoint':
-            stripped = re.sub(r'^(?:phong|dia diem|diem|so|vi tri|nut|waypoint)\s+', '', name)
-            candidates = {name, stripped}
+            digits = {'khong': '0', 'mot': '1', 'hai': '2', 'ba': '3', 'bon': '4',
+                      'nam': '5', 'sau': '6', 'bay': '7', 'tam': '8', 'chin': '9', 'muoi': '10'}
+            stripped = re.sub(r'^(?:(?:phong|dia diem|diem|so|vi tri|nut|waypoint)\s+)+', '', norm)
+            candidates = {norm, stripped}
             if stripped in QUICK_SLOT_WORD_TO_NUM:
                 candidates.add(QUICK_SLOT_WORD_TO_NUM[stripped])
+            room = re.fullmatch(r'(?:(?:phong|dia diem|diem|so|vi tri|nut|waypoint)\s+)*(?:x|ich)\s*(.+)', norm)
+            if room:
+                parts = re.split(r'\s*(?:\.|cham)\s*', room[1])
+                parts = [digits.get(part, part) for part in parts]
+                if all(part.isdecimal() for part in parts):
+                    candidates.add('x' + '.'.join(parts))
             matches = [
                 (item['display_name'], [key])
                 for key, item in waypoints.items()
@@ -957,7 +1017,7 @@ class RobotUI(QMainWindow):
                 (label, route.get('sequence'))
                 for label, route in routes.items()
                 if isinstance(route, dict) and route.get('map_name') == map_name
-                and normalize_name(label) == name
+                and normalize_name(label) == norm
             ]
         if len(matches) != 1:
             return None
@@ -969,10 +1029,269 @@ class RobotUI(QMainWindow):
             return None
         return label, keys, [waypoints[key] for key in keys]
 
+    def _mission_busy(self):
+        return bool(self._active_mission_step or self._mission_steps)
+
+    def _nav_precheck_error(self):
+        mapping = getattr(self, '_new_map_dialog', None)
+        if mapping is not None and mapping.mapping_process is not None:
+            return 'Hãy kết thúc tạo bản đồ trước khi điều hướng.'
+        if self._map_loading:
+            return 'Đang thay bản đồ; hãy chờ hoàn tất và đặt lại vị trí trong RViz.'
+        if (self._stop_requested or not self._arbiter
+                or time.monotonic() - self._arbiter_stamp > 1.0
+                or self._arbiter.get('emergency_stop')
+                or not self._arbiter.get('healthy')):
+            return 'Bộ phân xử vận tốc chưa sẵn sàng hoặc đang khóa dừng.'
+        return None
+
+    def _yumi_precheck_error(self):
+        dialog = self._yumi_connection_dialog
+        if dialog is None or not dialog.is_connected():
+            return 'Chưa kết nối TCP tới YuMi. Đã hủy toàn bộ lệnh.'
+        if dialog.is_busy():
+            return 'YuMi đang bận thực hiện hành động khác. Đã hủy toàn bộ lệnh.'
+        return None
+
+    def _validate_mission_plan(self, raw_steps, map_name):
+        if not isinstance(raw_steps, list) or not raw_steps:
+            return None, 'Chuỗi lệnh điều khiển trống.'
+        if len(raw_steps) > 20:
+            return None, 'Chuỗi lệnh quá dài (tối đa 20 bước).'
+        if self._mission_busy() or self._navigation_busy():
+            return None, 'Robot đang thực hiện nhiệm vụ khác. Hãy dừng hoặc chờ hoàn tất trước.'
+
+        uses_nav = any(isinstance(s, dict) and s.get('mode') in ('nav', 'parallel') for s in raw_steps)
+        uses_yumi = any(isinstance(s, dict) and s.get('mode') in ('yumi', 'parallel') for s in raw_steps)
+
+        if uses_yumi:
+            yumi_err = self._yumi_precheck_error()
+            if yumi_err:
+                return None, yumi_err
+        if uses_nav:
+            nav_err = self._nav_precheck_error()
+            if nav_err:
+                return None, nav_err
+
+        validated = []
+        for raw in raw_steps:
+            if not isinstance(raw, dict):
+                return None, 'Bước lệnh không hợp lệ.'
+            mode = raw.get('mode')
+            if mode == 'nav':
+                kind = raw.get('kind')
+                target = raw.get('target', '')
+                if kind not in ('waypoint', 'route'):
+                    return None, 'Loại đích điều hướng không hợp lệ.'
+                destination = self._resolve_conversation_destination(kind, target, map_name)
+                if destination is None:
+                    target_type = 'lộ trình' if kind == 'route' else 'địa điểm'
+                    return None, f'Không tìm thấy {target_type} "{target}" phù hợp duy nhất trên bản đồ hiện tại.'
+                label, sequence, _ = destination
+                prefix = 'Chạy lộ trình' if kind == 'route' else 'Đi tới'
+                validated.append({
+                    'mode': 'nav',
+                    'nav_kind': kind,
+                    'nav_target': target,
+                    'nav_label': label,
+                    'nav_sequence': sequence,
+                    'yumi_action': None,
+                    'yumi_label': None,
+                    'summary': f'{prefix}: {label}',
+                })
+            elif mode == 'yumi':
+                action = str(raw.get('action') or '').strip().upper()
+                if action not in YUMI_ACTIONS:
+                    return None, f'Hành động YuMi không hỗ trợ: {action}.'
+                yumi_label = YUMI_ACTIONS[action]
+                validated.append({
+                    'mode': 'yumi',
+                    'nav_kind': None,
+                    'nav_target': None,
+                    'nav_label': None,
+                    'nav_sequence': None,
+                    'yumi_action': action,
+                    'yumi_label': yumi_label,
+                    'summary': f'YuMi thực hiện: {yumi_label}',
+                })
+            elif mode == 'parallel':
+                nav_info = raw.get('nav')
+                action = str(raw.get('yumi') or '').strip().upper()
+                if not isinstance(nav_info, dict) or nav_info.get('kind') not in ('waypoint', 'route'):
+                    return None, 'Lệnh song song thiếu thông tin đích di chuyển.'
+                if action not in YUMI_ACTIONS:
+                    return None, f'Hành động YuMi không hỗ trợ: {action}.'
+                kind = nav_info['kind']
+                target = nav_info.get('target', '')
+                destination = self._resolve_conversation_destination(kind, target, map_name)
+                if destination is None:
+                    target_type = 'lộ trình' if kind == 'route' else 'địa điểm'
+                    return None, f'Không tìm thấy {target_type} "{target}" phù hợp duy nhất trên bản đồ hiện tại.'
+                label, sequence, _ = destination
+                yumi_label = YUMI_ACTIONS[action]
+                prefix = 'chạy lộ trình' if kind == 'route' else 'đi tới'
+                validated.append({
+                    'mode': 'parallel',
+                    'nav_kind': kind,
+                    'nav_target': target,
+                    'nav_label': label,
+                    'nav_sequence': sequence,
+                    'yumi_action': action,
+                    'yumi_label': yumi_label,
+                    'summary': f'Vừa {prefix} {label} vừa YuMi thực hiện: {yumi_label}',
+                })
+            else:
+                return None, f'Kiểu bước lệnh không hỗ trợ: {mode}.'
+        return validated, None
+
+    def _start_mission_plan(self, validated_steps):
+        self._mission_generation += 1
+        self._mission_steps = [
+            {
+                **step,
+                'nav_done': step['mode'] == 'yumi',
+                'yumi_done': step['mode'] == 'nav',
+                'yumi_dispatched': False,
+                'nav_generation': None,
+            }
+            for step in validated_steps
+        ]
+        self._active_mission_step = None
+        return self._start_next_mission_step(self._mission_generation)
+
+    def _start_next_mission_step(self, mission_gen):
+        if mission_gen != self._mission_generation or self._closing or self._closed or self._stop_requested:
+            return False
+        if not self._mission_steps:
+            self._active_mission_step = None
+            self.log('[mission] Đã hoàn thành toàn bộ chuỗi lệnh điều khiển.')
+            return True
+
+        step = self._mission_steps.pop(0)
+        self._active_mission_step = step
+        self.log(f"[mission] Bắt đầu bước: {step['summary']}")
+
+        if step['mode'] == 'yumi':
+            yumi_err = self._yumi_precheck_error()
+            if yumi_err:
+                self._abort_mission(yumi_err, cancel_nav=False)
+                return False
+            step['yumi_dispatched'] = True
+            ok, err = self._yumi_connection_dialog.send_job(step['yumi_action'], step['yumi_label'])
+            if not ok:
+                self._abort_mission(err, cancel_nav=False)
+                return False
+            return True
+
+        if step['mode'] == 'parallel':
+            yumi_err = self._yumi_precheck_error()
+            if yumi_err:
+                self._abort_mission(yumi_err, cancel_nav=False)
+                return False
+
+        started = self._run_waypoint_sequence(step['nav_sequence'], from_mission=True)
+        if not started:
+            self._abort_mission('Không gửi được mục tiêu điều hướng tới Nav2.', cancel_nav=False)
+            return False
+        return True
+
+    def _on_mission_nav_accepted(self, generation):
+        step = self._active_mission_step
+        if step is None or step['nav_generation'] != generation:
+            return
+        if step['mode'] != 'parallel' or step['yumi_dispatched']:
+            return
+        yumi_err = self._yumi_precheck_error()
+        if yumi_err:
+            self._abort_mission(yumi_err, cancel_nav=True)
+            return
+        step['yumi_dispatched'] = True
+        ok, err = self._yumi_connection_dialog.send_job(step['yumi_action'], step['yumi_label'])
+        if not ok:
+            self._abort_mission(err, cancel_nav=True)
+            return
+        self.log(f"[mission] Nav2 đã nhận mục tiêu; đã gửi lệnh YuMi song song: {step['yumi_label']} ({step['yumi_action']}).")
+
+    def _on_mission_nav_finished(self, generation, succeeded, reason=''):
+        step = self._active_mission_step
+        if step is None or step['nav_generation'] != generation:
+            return
+        if not succeeded:
+            self._abort_mission(reason or 'Điều hướng Nav2 thất bại hoặc bị hủy.', cancel_nav=False)
+            return
+        step['nav_done'] = True
+        self._check_active_mission_step_complete()
+
+    def _on_yumi_job_started(self, job):
+        self.log(f'[YuMi] Bắt đầu thực hiện: {job}')
+
+    def _on_yumi_job_done(self, job):
+        self.log(f'[YuMi] Đã hoàn thành: {job}')
+        step = self._active_mission_step
+        if step is None or step['mode'] not in ('yumi', 'parallel'):
+            return
+        if not step['yumi_dispatched'] or step['yumi_done']:
+            return
+        step['yumi_done'] = True
+        self._check_active_mission_step_complete()
+
+    def _on_yumi_job_error(self, message):
+        self.log(f'[YuMi] Báo lỗi: {message}')
+        if self._mission_busy():
+            self._abort_mission(f'YuMi báo lỗi ({message}).', cancel_nav=True)
+
+    def _on_yumi_connection_lost(self, detail):
+        self.log(f'[YuMi] {detail}')
+        if self._mission_busy():
+            self._abort_mission(f'Mất kết nối TCP tới YuMi ({detail}).', cancel_nav=True)
+
+    def _check_active_mission_step_complete(self):
+        step = self._active_mission_step
+        if step is None:
+            return
+        if step['nav_done'] and step['yumi_done']:
+            self.log(f"[mission] Hoàn tất bước: {step['summary']}")
+            self._active_mission_step = None
+            mission_gen = self._mission_generation
+            QTimer.singleShot(300, lambda mg=mission_gen: self._start_next_mission_step(mg))
+
+    def _abort_mission(self, reason, cancel_nav=False):
+        had_mission = self._mission_busy()
+        self._mission_generation += 1
+        self._mission_steps.clear()
+        self._active_mission_step = None
+        if had_mission:
+            self.log(f'[mission] Đã hủy các bước còn lại: {reason}')
+        if cancel_nav and self._navigation_busy():
+            self.cancel_navigation()
+
     def _handle_conversation_command(self, kind, name):
         if kind == 'stop':
             self.stop_robot()
-            return 'Đã yêu cầu hủy điều hướng Nav2.'
+            return 'Đã yêu cầu hủy điều hướng Nav2 và chuỗi lệnh hiện tại.'
+        if kind == 'plan':
+            try:
+                map_name = get_current_map_name()
+                validated, error = self._validate_mission_plan(name, map_name)
+                if error:
+                    return error
+                summary_lines = [f'{idx}. {step["summary"]}' for idx, step in enumerate(validated, 1)]
+                prompt = 'Thực hiện chuỗi lệnh sau?\n\n' + '\n'.join(summary_lines)
+                if not confirm_dialog(self, 'Xác nhận lệnh điều khiển', prompt):
+                    return 'Đã hủy yêu cầu điều khiển.'
+                if self._closing or self._closed or get_current_map_name() != map_name:
+                    return 'Bản đồ hoặc trạng thái giao diện đã thay đổi. Hãy gửi lại lệnh.'
+                revalidated, error = self._validate_mission_plan(name, map_name)
+                if error or [s['summary'] for s in revalidated] != [s['summary'] for s in validated]:
+                    return error or 'Dữ liệu đích hoặc trạng thái robot đã thay đổi. Hãy gửi lại lệnh.'
+            except (OSError, ValueError, KeyError, TypeError):
+                return 'Không đọc được bản đồ, địa điểm hoặc lộ trình đã lưu.'
+            if self._start_mission_plan(revalidated):
+                if len(revalidated) == 1:
+                    return f'Đã bắt đầu: {revalidated[0]["summary"]}.'
+                return f'Đã bắt đầu chuỗi {len(revalidated)} bước: ' + '; '.join(s['summary'] for s in revalidated) + '.'
+            return 'Chưa gửi được lệnh điều khiển. Hãy kiểm tra Nav2, YuMi và trạng thái trên màn hình.'
+
         target_type = 'lộ trình' if kind == 'route' else 'địa điểm'
         try:
             map_name = get_current_map_name()
@@ -994,16 +1313,16 @@ class RobotUI(QMainWindow):
             return f'Đã gửi yêu cầu điều hướng cho {target_type} {label}.'
         return 'Chưa gửi được yêu cầu điều hướng. Hãy kiểm tra Nav2 và trạng thái trên màn hình.'
 
-    def _run_waypoint_sequence(self, sequence):
+    def _run_waypoint_sequence(self, sequence, from_mission=False):
         if self._map_loading:
             self.log('Đang thay bản đồ; hãy chờ hoàn tất và đặt lại vị trí trong RViz.')
-            return
+            return False
         if self._stop_requested or not self._arbiter or time.monotonic()-self._arbiter_stamp > 1.0 or self._arbiter.get('emergency_stop') or not self._arbiter.get('healthy'):
             self.log('Bộ phân xử vận tốc chưa sẵn sàng hoặc đang khóa dừng.')
-            return
-        if self._navigation_busy():
+            return False
+        if self._navigation_busy() or (not from_mission and self._mission_busy()):
             self.log('Đang chạy hoặc chờ hủy; hãy dừng và chờ kết quả trước khi chọn địa điểm mới.')
-            return
+            return False
         self._waypoints = self._load_waypoints()
         current_map = get_current_map_name()
         if (not isinstance(sequence, list) or not sequence
@@ -1011,9 +1330,11 @@ class RobotUI(QMainWindow):
                        for key in sequence)):
             warning_dialog(self, 'Không thể điều hướng',
                                 'Lộ trình trống hoặc có địa điểm không thuộc bản đồ hiện tại.')
-            return
+            return False
         # Keep keys as a list: waypoint names may contain commas.
         self.cancel_navigation()
+        if from_mission and self._active_mission_step is not None:
+            self._active_mission_step['nav_generation'] = self._navigation_generation
         self._waypoint_queue = list(sequence)
         self._send_next_waypoint()
         return self._nav_pending
@@ -1063,6 +1384,7 @@ class RobotUI(QMainWindow):
             self.log(
                 "[robot] Đã hoàn thành hành trình"
             )
+            self._on_mission_nav_finished(generation, succeeded=True)
             return
 
         target = self._waypoint_queue.pop(0)
@@ -1112,6 +1434,7 @@ class RobotUI(QMainWindow):
                 self.log(
                     f"Không tìm thấy địa điểm: {target}"
                 )
+                self._on_mission_nav_finished(generation, succeeded=False, reason=f'Không tìm thấy địa điểm: {target}')
                 return
 
             display_name = waypoint.get('display_name', target)
@@ -1127,6 +1450,7 @@ class RobotUI(QMainWindow):
                 "Nav2 chưa sẵn sàng: "
                 "/navigate_to_pose không tồn tại"
             )
+            self._on_mission_nav_finished(generation, succeeded=False, reason='Nav2 chưa sẵn sàng (/navigate_to_pose).')
             return
 
         # ============================================================
@@ -1191,6 +1515,7 @@ class RobotUI(QMainWindow):
             self._nav_pending = False
             self._waypoint_queue.clear()
             self.log(f'Lỗi gửi địa điểm: {exc}')
+            self._on_mission_nav_finished(generation, succeeded=False, reason=f'Lỗi gửi địa điểm: {exc}')
             return
 
         future.add_done_callback(
@@ -1217,6 +1542,7 @@ class RobotUI(QMainWindow):
                 f"Lỗi gửi mục tiêu Nav2: {e}"
             )
             self._waypoint_queue.clear()
+            self._on_mission_nav_finished(generation, succeeded=False, reason=f'Lỗi gửi mục tiêu Nav2: {e}')
             return
 
         if not goal_handle.accepted:
@@ -1226,6 +1552,7 @@ class RobotUI(QMainWindow):
             )
 
             self._waypoint_queue.clear()
+            self._on_mission_nav_finished(generation, succeeded=False, reason='Nav2 từ chối địa điểm.')
             return
 
         self._nav_goal_handle = goal_handle
@@ -1233,6 +1560,7 @@ class RobotUI(QMainWindow):
         self.log(
             "Nav2 đã nhận địa điểm"
         )
+        self._on_mission_nav_accepted(generation)
 
         result_future = (
             goal_handle.get_result_async()
@@ -1264,6 +1592,7 @@ class RobotUI(QMainWindow):
             )
 
             self._waypoint_queue.clear()
+            self._on_mission_nav_finished(generation, succeeded=False, reason=f'Lỗi nhận kết quả Nav2: {e}')
             return
 
         self._nav_goal_handle = None
@@ -1283,11 +1612,11 @@ class RobotUI(QMainWindow):
 
         elif status == GoalStatus.STATUS_ABORTED:
 
-            # Previously ABORTED fell into the failure branch below and cleared
-            # the entire route. Skip this failed destination only; cancellation
-            # and unexpected results still stop the route.
-            # Previous behavior: self._waypoint_queue.clear()
-            if self._waypoint_queue and not self._stop_requested:
+            if self._active_mission_step is not None and self._active_mission_step.get('nav_generation') == generation:
+                self._waypoint_queue.clear()
+                self.log('[robot] Điểm hiện tại thất bại (aborted); hủy toàn bộ chuỗi lệnh.')
+                self._on_mission_nav_finished(generation, succeeded=False, reason='Điều hướng Nav2 thất bại (aborted).')
+            elif self._waypoint_queue and not self._stop_requested:
                 self.log('[robot] Điểm hiện tại thất bại (aborted); bỏ qua và đi điểm tiếp theo.')
                 QTimer.singleShot(
                     300,
@@ -1304,6 +1633,7 @@ class RobotUI(QMainWindow):
             )
 
             self._waypoint_queue.clear()
+            self._on_mission_nav_finished(generation, succeeded=False, reason='Điều hướng Nav2 đã bị hủy.')
 
         else:
 
@@ -1313,6 +1643,7 @@ class RobotUI(QMainWindow):
             )
 
             self._waypoint_queue.clear()
+            self._on_mission_nav_finished(generation, succeeded=False, reason=f'Điều hướng Nav2 thất bại (status={status}).')
 
     def _nav_feedback_callback(
         self,
@@ -1369,7 +1700,7 @@ class RobotUI(QMainWindow):
 
     def delete_waypoint(self, key):
         try:
-            if self._navigation_busy():
+            if self._navigation_busy() or self._mission_busy():
                 raise ValueError('Hãy dừng hành trình trước khi xóa địa điểm.')
             data, snapshot = load_waypoint_file(self._waypoints_file)
             reason = deletion_reason(key, data[key])

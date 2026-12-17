@@ -1,7 +1,7 @@
 """Persistent TCP client for the Yumi connection popup."""
 from ipaddress import IPv4Address
 
-from PyQt6.QtCore import QSettings, Qt, QTimer
+from PyQt6.QtCore import QSettings, Qt, QTimer, pyqtSignal
 from PyQt6.QtNetwork import QAbstractSocket, QHostAddress, QNetworkInterface, QTcpSocket
 from PyQt6.QtWidgets import (
     QDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout,
@@ -10,7 +10,19 @@ from PyQt6.QtWidgets import (
 from styles import DIALOG_STYLESHEET
 
 
+YUMI_ACTIONS = {
+    'PHATBANG': 'Phát bằng',
+    'THATIM': 'Thả tim',
+    'NHAYMUA': 'Nhảy múa',
+}
+
+
 class YumiConnectionDialog(QDialog):
+    job_started = pyqtSignal(str)
+    job_done = pyqtSignal(str)
+    job_error = pyqtSignal(str)
+    connection_lost = pyqtSignal(str)
+
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle('Giao tiếp với Yumi')
@@ -22,6 +34,7 @@ class YumiConnectionDialog(QDialog):
         self._socket = QTcpSocket(self)
         self._rx_buffer = bytearray()
         self._busy = False
+        self._active_job = None
         self._connect_timer = QTimer(self)
         self._connect_timer.setSingleShot(True)
         self._connect_timer.setInterval(5000)
@@ -89,9 +102,29 @@ class YumiConnectionDialog(QDialog):
 
         self._socket.stateChanged.connect(self._update_controls)
         self._socket.connected.connect(self._connected)
+        self._socket.disconnected.connect(self._disconnected)
         self._socket.errorOccurred.connect(self._socket_error)
         self._socket.readyRead.connect(self._read_input)
         self._update_controls(self._socket.state())
+
+    def is_connected(self):
+        return self._socket.state() == QAbstractSocket.SocketState.ConnectedState
+
+    def is_busy(self):
+        return self._busy
+
+    def send_job(self, command, label=None):
+        code = str(command or '').strip().upper()
+        if code not in YUMI_ACTIONS:
+            return False, f'Hành động YuMi không hợp lệ: {command}'
+        if not self.is_connected():
+            return False, 'Chưa kết nối TCP tới YuMi.'
+        if self._busy:
+            return False, 'YuMi đang bận thực hiện hành động khác.'
+        display = label or YUMI_ACTIONS[code]
+        if self._send_job(code, display):
+            return True, ''
+        return False, f'Không gửi được lệnh {display} ({code}) tới YuMi.'
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -128,6 +161,7 @@ class YumiConnectionDialog(QDialog):
         disconnected = state == QAbstractSocket.SocketState.UnconnectedState
         if not connected:
             self._busy = False
+            self._active_job = None
         can_send = connected and not self._busy
         self._ip.setEnabled(disconnected)
         self._port.setEnabled(disconnected)
@@ -160,6 +194,7 @@ class YumiConnectionDialog(QDialog):
         self._connect_timer.stop()
         self._rx_buffer.clear()
         self._busy = False
+        self._active_job = None
         self._socket.setSocketOption(QAbstractSocket.SocketOption.KeepAliveOption, 1)
         self._settings.setValue('yumi_tcp/ip', self._ip.text())
         self._settings.setValue('yumi_tcp/port', self._port.text())
@@ -167,18 +202,32 @@ class YumiConnectionDialog(QDialog):
         self._status.setText('Đã kết nối thành công tới YuMi.')
         self._update_controls(self._socket.state())
 
+    def _disconnected(self):
+        self._connect_timer.stop()
+        self._rx_buffer.clear()
+        self._busy = False
+        self._active_job = None
+        self._update_controls(self._socket.state())
+        self.connection_lost.emit('Kết nối TCP tới YuMi đã bị ngắt.')
+
     def _connect_timeout(self):
         self._socket.abort()
         self._busy = False
+        self._active_job = None
         self._status.setText('Kết nối thất bại. Đã hết thời gian chờ.')
         self._update_controls(self._socket.state())
 
     def _socket_error(self, _error):
-        message = 'Kết nối thất bại' if self._connect_timer.isActive() else 'Mất kết nối'
+        was_connecting = self._connect_timer.isActive()
+        message = 'Kết nối thất bại' if was_connecting else 'Mất kết nối'
         self._connect_timer.stop()
         self._busy = False
-        self._status.setText(f'{message}. {self._socket.errorString()}')
+        self._active_job = None
+        detail = f'{message}. {self._socket.errorString()}'
+        self._status.setText(detail)
         self._update_controls(self._socket.state())
+        if not was_connecting:
+            self.connection_lost.emit(detail)
 
     def _read_input(self):
         # TCP is a byte stream; buffer until a complete newline-delimited message arrives.
@@ -190,18 +239,24 @@ class YumiConnectionDialog(QDialog):
             message = raw_message.decode('utf-8', errors='replace')
             if message.startswith('START:'):
                 self._busy = True
-                job = message.split(':', 1)[1]
+                job = message.split(':', 1)[1].strip()
+                self._active_job = job
                 self._status.setText(f'YuMi đang thực hiện: {job}')
                 self._update_controls(self._socket.state())
+                self.job_started.emit(job)
             elif message.startswith('DONE:'):
                 self._busy = False
-                job = message.split(':', 1)[1]
+                job = message.split(':', 1)[1].strip()
+                self._active_job = None
                 self._status.setText(f'YuMi đã hoàn thành: {job}')
                 self._update_controls(self._socket.state())
+                self.job_done.emit(job)
             elif message.startswith('ERR:'):
                 self._busy = False
+                self._active_job = None
                 self._status.setText(f'YuMi báo lỗi: {message}')
                 self._update_controls(self._socket.state())
+                self.job_error.emit(message)
             else:
                 self._status.setText(f'Nhận từ YuMi: {message}')
             print(f'[TCP RX] {message}', flush=True)
@@ -219,14 +274,18 @@ class YumiConnectionDialog(QDialog):
 
     def _send_job(self, command, label):
         if self._socket.state() != QAbstractSocket.SocketState.ConnectedState or self._busy:
-            return
+            return False
         self._busy = True
+        self._active_job = command
         self._update_controls(self._socket.state())
         if self._send(command):
             self._status.setText(f'Đã gửi lệnh {label} ({command}), chờ YuMi thực hiện…')
-        else:
-            self._busy = False
-            self._update_controls(self._socket.state())
+            return True
+        self._busy = False
+        self._active_job = None
+        self._update_controls(self._socket.state())
+        self.job_error.emit(f'Không gửi được lệnh {command} tới YuMi.')
+        return False
 
     def _send(self, command):
         if self._socket.state() != QAbstractSocket.SocketState.ConnectedState:
