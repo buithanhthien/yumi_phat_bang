@@ -14,10 +14,12 @@ import signal
 import subprocess
 import sys
 import html
+from pathlib import Path
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QPushButton, QLabel, QTextEdit, QStackedWidget, QButtonGroup)
 from PyQt6.QtCore import QTimer, Qt, QSize
-from PyQt6.QtGui import QFont
+from PyQt6.QtGui import QFont, QTextCursor
+from ament_index_python.packages import PackageNotFoundError, get_package_prefix
 import rclpy
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
@@ -33,7 +35,7 @@ from action_msgs.msg import GoalStatus
 from action_msgs.srv import CancelGoal
 from nav2_msgs.action import NavigateToPose
 from nav2_msgs.srv import LoadMap
-from config import SETTINGS, SOURCE_PATH, UI_DIRECTORY, shell_source_workspace, robot_command
+from config import SETTINGS, SOURCE_PATH, UI_DIRECTORY, shell_source_workspace, robot_command, workspace_setup_error
 from map_utils import get_current_map_path, get_current_map_name, update_map_files
 from waypoint_store import load_waypoint_file, resolve_waypoint, save_waypoint_file, deletion_reason, route_references
 from waypoint_dialogs import DestinationDialog, WaypointPickerDialog, NewWaypointDialog, PathManagerDialog, NewPathDialog, DIALOG_STYLE
@@ -250,9 +252,16 @@ class RobotUI(QMainWindow):
 
 
     def log(self, message):
-        print(message)
+        text = str(message)
+        print(text)
         if hasattr(self, 'log_box'):
-            self.log_box.append(html.escape(str(message)))
+            cursor = self.log_box.textCursor()
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            if not self.log_box.document().isEmpty():
+                cursor.insertText('\n')
+            cursor.insertText(text)
+            self.log_box.setTextCursor(cursor)
+            self.log_box.ensureCursorVisible()
 
     def show_stm32_diagnostics(self):
         self.log('Trạng thái STM32 được xác định từ dữ liệu odometry: ' + SETTINGS['odom_topic'])
@@ -376,9 +385,21 @@ class RobotUI(QMainWindow):
                 agent_running = bool(sockets.stdout.strip())
             except (OSError, subprocess.SubprocessError) as exc:
                 self.log(f'Chưa kiểm tra được cổng Agent 8888: {exc}')
+        if not agent_running and not self._has_ros_package('micro_ros_agent'):
+            self.log('Chưa cài gói micro_ros_agent; tạm bỏ qua kết nối STM32 (start_agent:=false).')
+            agent_running = True
         arguments += enabled('start_agent', agent_running)
         arguments += enabled('start_velocity_arbiter', ('velocity_arbiter', '/') in nodes)
         return arguments
+
+    def _has_ros_package(self, package_name):
+        if (Path(SOURCE_PATH) / 'install' / package_name).is_dir():
+            return True
+        try:
+            get_package_prefix(package_name)
+            return True
+        except PackageNotFoundError:
+            return False
 
     def start_nav2(self):
         if self._nav_process is not None and self._nav_process.poll() is None:
@@ -395,6 +416,11 @@ class RobotUI(QMainWindow):
         mapping = getattr(self, '_new_map_dialog', None)
         if mapping is not None and mapping.mapping_process is not None:
             self.log('Hãy kết thúc tạo bản đồ trước khi bật Nav2.')
+            return
+        setup_error = workspace_setup_error()
+        if setup_error:
+            self.navigation_label.setText('Điều hướng: ' + setup_error)
+            self.log('Không thể bật Nav2: ' + setup_error)
             return
         try:
             arguments = self._nav2_hardware_arguments()
