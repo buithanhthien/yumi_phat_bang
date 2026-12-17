@@ -14,10 +14,12 @@ import signal
 import subprocess
 import sys
 import html
+from pathlib import Path
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
-    QHBoxLayout, QGridLayout, QPushButton, QLabel, QTextEdit)
+    QHBoxLayout, QGridLayout, QPushButton, QLabel, QTextEdit, QStackedWidget, QButtonGroup)
 from PyQt6.QtCore import QTimer, Qt, QSize
-from PyQt6.QtGui import QFont
+from PyQt6.QtGui import QFont, QTextCursor
+from ament_index_python.packages import PackageNotFoundError, get_package_prefix
 import rclpy
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
@@ -33,7 +35,7 @@ from action_msgs.msg import GoalStatus
 from action_msgs.srv import CancelGoal
 from nav2_msgs.action import NavigateToPose
 from nav2_msgs.srv import LoadMap
-from config import SETTINGS, SOURCE_PATH, UI_DIRECTORY, shell_source_workspace, robot_command
+from config import SETTINGS, SOURCE_PATH, UI_DIRECTORY, shell_source_workspace, robot_command, workspace_setup_error
 from map_utils import get_current_map_path, get_current_map_name, update_map_files
 from waypoint_store import load_waypoint_file, resolve_waypoint, save_waypoint_file, deletion_reason, route_references
 from waypoint_dialogs import DestinationDialog, WaypointPickerDialog, NewWaypointDialog, PathManagerDialog, NewPathDialog, DIALOG_STYLE
@@ -45,13 +47,13 @@ from new_map_layout import NewMapUI
 from load_map_dialog import LoadMapDialog
 from mapping_process import MappingProcess, stop_previous_yumi_nav2
 from yumi_connection_dialog_full_duplex import YumiConnectionDialog
+from rviz_minimize import RvizMinimizeWidget, RvizConfig
 
 QUICK_SLOT_WORDS = {
     1: 'một', 2: 'hai', 3: 'ba', 4: 'bốn', 5: 'năm',
     6: 'sáu', 7: 'bảy', 8: 'tám', 9: 'chín', 10: 'mười',
 }
 QUICK_SLOT_WORD_TO_NUM = {normalize_name(word): str(slot) for slot, word in QUICK_SLOT_WORDS.items()}
-
 
 class RobotUI(QMainWindow):
     def __init__(self):
@@ -108,6 +110,7 @@ class RobotUI(QMainWindow):
         self.setStyleSheet(DIALOG_STYLE + STARTUP_STYLESHEET)
         central = QWidget()
         central.setObjectName('startup-root')
+        self._dashboard = central
         self.setCentralWidget(central)
         layout = QHBoxLayout(central)
         layout.setContentsMargins(0,0,0,0)
@@ -173,10 +176,56 @@ class RobotUI(QMainWindow):
         for card in (self.stm32_card,self.front_lidar_card,self.rear_lidar_card):
             cards.addWidget(card['widget'],1)
         body.addLayout(cards)
+        nav_bar = QHBoxLayout()
         self.navigation_label = QLabel('Điều hướng: chưa khởi động')
-        body.addWidget(self.navigation_label)
+        nav_bar.addWidget(self.navigation_label, 1)
+        switch_box = QWidget()
+        switch_box.setObjectName('view-switch')
+        switch_layout = QHBoxLayout(switch_box)
+        switch_layout.setContentsMargins(4, 4, 4, 4)
+        switch_layout.setSpacing(4)
+        self._view_switch_group = QButtonGroup(self)
+        self._view_switch_group.setExclusive(True)
+        self._chat_tab_btn = QPushButton('Hội thoại')
+        self._chat_tab_btn.setObjectName('switch-btn')
+        self._chat_tab_btn.setCheckable(True)
+        self._chat_tab_btn.setChecked(True)
+        self._chat_tab_btn.clicked.connect(lambda: self._show_main_view('chat'))
+        self._rviz_tab_btn = QPushButton('RViz')
+        self._rviz_tab_btn.setObjectName('switch-btn')
+        self._rviz_tab_btn.setCheckable(True)
+        self._rviz_tab_btn.clicked.connect(lambda: self._show_main_view('rviz'))
+        for btn in (self._chat_tab_btn, self._rviz_tab_btn):
+            self._view_switch_group.addButton(btn)
+            switch_layout.addWidget(btn)
+        nav_bar.addWidget(switch_box)
+        body.addLayout(nav_bar)
+
+        self._main_stack = QStackedWidget()
         self._conversation = ConversationPanel(self._handle_conversation_command, self)
-        body.addWidget(self._conversation, 1)
+        self._main_stack.addWidget(self._conversation)
+
+        self._rviz_stack = QStackedWidget()
+        self._rviz_placeholder = QWidget()
+        self._rviz_placeholder.setObjectName('rviz-placeholder')
+        placeholder_layout = QVBoxLayout(self._rviz_placeholder)
+        placeholder_label = QLabel("Nav2 isn't on")
+        placeholder_label.setObjectName('rviz-placeholder-label')
+        placeholder_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        placeholder_layout.addWidget(placeholder_label)
+        self._rviz_stack.addWidget(self._rviz_placeholder)
+
+        self._rviz_view = RvizMinimizeWidget(
+            config=RvizConfig.from_robot_config(SETTINGS),
+            ros_node=self._ros_node,
+            on_log=self.log,
+            parent=self,
+        )
+        self._rviz_stack.addWidget(self._rviz_view)
+        self._update_rviz_visibility()
+        self._main_stack.addWidget(self._rviz_stack)
+        self._main_stack.setCurrentWidget(self._conversation)
+        body.addWidget(self._main_stack, 1)
         self.log_box = QTextEdit()
         self.log_box.setReadOnly(True)
         self.log_box.setMaximumHeight(120)
@@ -381,6 +430,29 @@ class RobotUI(QMainWindow):
             return
         self._run_waypoint_sequence([key])
 
+    def _is_nav2_active(self):
+        nav_running = self._nav_process is not None and self._nav_process.poll() is None
+        return (nav_running or self._nav_client.server_is_ready()
+                or self._map_parameters.services_are_ready())
+
+    def _update_rviz_visibility(self):
+        if not hasattr(self, '_rviz_stack'):
+            return
+        target = self._rviz_view if self._is_nav2_active() else self._rviz_placeholder
+        if self._rviz_stack.currentWidget() is not target:
+            self._rviz_stack.setCurrentWidget(target)
+
+    def _show_main_view(self, view_name):
+        if view_name == 'rviz':
+            self._update_rviz_visibility()
+            self._main_stack.setCurrentWidget(self._rviz_stack)
+            if not self._rviz_tab_btn.isChecked():
+                self._rviz_tab_btn.setChecked(True)
+        else:
+            self._main_stack.setCurrentWidget(self._conversation)
+            if not self._chat_tab_btn.isChecked():
+                self._chat_tab_btn.setChecked(True)
+
     def _spin(self):
         if self._closing or self._closed or not rclpy.ok():
             return
@@ -388,9 +460,16 @@ class RobotUI(QMainWindow):
 
 
     def log(self, message):
-        print(message)
+        text = str(message)
+        print(text)
         if hasattr(self, 'log_box'):
-            self.log_box.append(html.escape(str(message)))
+            cursor = self.log_box.textCursor()
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            if not self.log_box.document().isEmpty():
+                cursor.insertText('\n')
+            cursor.insertText(text)
+            self.log_box.setTextCursor(cursor)
+            self.log_box.ensureCursorVisible()
 
     def show_stm32_diagnostics(self):
         self.log('Trạng thái STM32 được xác định từ dữ liệu odometry: ' + SETTINGS['odom_topic'])
@@ -474,6 +553,7 @@ class RobotUI(QMainWindow):
             self._cancel_all_future = None
             self._cancel_all_ok = False
             self._latest_pose = None
+            self._update_rviz_visibility()
             self.navigation_label.setText('Điều hướng: Nav2 đã tắt')
             self.log('Đã tắt Nav2/RViz và phần cứng do giao diện khởi chạy.')
         except Exception as exc:
@@ -513,23 +593,42 @@ class RobotUI(QMainWindow):
                 agent_running = bool(sockets.stdout.strip())
             except (OSError, subprocess.SubprocessError) as exc:
                 self.log(f'Chưa kiểm tra được cổng Agent 8888: {exc}')
+        if not agent_running and not self._has_ros_package('micro_ros_agent'):
+            self.log('Chưa cài gói micro_ros_agent; tạm bỏ qua kết nối STM32 (start_agent:=false).')
+            agent_running = True
         arguments += enabled('start_agent', agent_running)
         arguments += enabled('start_velocity_arbiter', ('velocity_arbiter', '/') in nodes)
         return arguments
 
+    def _has_ros_package(self, package_name):
+        if (Path(SOURCE_PATH) / 'install' / package_name).is_dir():
+            return True
+        try:
+            get_package_prefix(package_name)
+            return True
+        except PackageNotFoundError:
+            return False
+
     def start_nav2(self):
         if self._nav_process is not None and self._nav_process.poll() is None:
             self.log('Nav2 do giao diện khởi chạy vẫn đang hoạt động.')
+            self._show_main_view('rviz')
             return
         if not get_current_map_path():
             self.log('Hãy tải bản đồ trước khi bật Nav2.')
             return
         if self._nav_client.server_is_ready() or self._map_parameters.services_are_ready():
             self.log('Nav2 hoặc map_server đã chạy bên ngoài giao diện; giữ phiên hiện tại.')
+            self._show_main_view('rviz')
             return
         mapping = getattr(self, '_new_map_dialog', None)
         if mapping is not None and mapping.mapping_process is not None:
             self.log('Hãy kết thúc tạo bản đồ trước khi bật Nav2.')
+            return
+        setup_error = workspace_setup_error()
+        if setup_error:
+            self.navigation_label.setText('Điều hướng: ' + setup_error)
+            self.log('Không thể bật Nav2: ' + setup_error)
             return
         try:
             arguments = self._nav2_hardware_arguments()
@@ -537,6 +636,7 @@ class RobotUI(QMainWindow):
                 robot_command('nav2_command', map=get_current_map_path()) + arguments))
             if not SETTINGS['nav2_opens_rviz']:
                 self._rviz_process = MappingProcess(shell_source_workspace(SETTINGS['rviz_command']))
+            self._show_main_view('rviz')
             self.log('Đã yêu cầu bật phần cứng còn thiếu, Nav2 và RViz. Đặt vị trí ban đầu trong RViz.')
         except Exception as exc:
             self.log(f'Không thể khởi chạy Nav2/RViz: {exc}')
@@ -575,6 +675,8 @@ class RobotUI(QMainWindow):
         if self._yumi_connection_dialog is not None:
             self._yumi_connection_dialog.disconnect()
             self._yumi_connection_dialog.close()
+        if hasattr(self, '_rviz_view') and self._rviz_view is not None:
+            self._rviz_view.shutdown()
         self._conversation.shutdown()
         for timer in (self._ros_spin_timer, self.status_timer, self.clock_timer):
             timer.stop()
@@ -646,6 +748,7 @@ class RobotUI(QMainWindow):
             return
         now = time.monotonic()
         self._sync_active_map(now)
+        self._update_rviz_visibility()
         ready = self._nav_client.server_is_ready()
         fresh = self._arbiter is not None and now - self._arbiter_stamp < 1.0
         nav_starting = self._nav_process is not None and self._nav_process.poll() is None

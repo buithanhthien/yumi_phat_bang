@@ -87,6 +87,12 @@ QWidget#startup-root QWidget#quick-panel QPushButton#quick-delete-btn:pressed { 
 QWidget#startup-root QWidget#quick-panel QPushButton#quick-run-btn { background: %(blue)s; color: white; border: 2px solid %(blue)s; border-radius: 12px; min-height: 56px; font-size: 22px; font-weight: 700; }
 QWidget#startup-root QWidget#quick-panel QPushButton#quick-run-btn:hover { background: %(blue_hover)s; border-color: %(blue_hover)s; }
 QWidget#startup-root QWidget#quick-panel QPushButton#quick-run-btn:pressed { background: #13255c; }
+QWidget#startup-root QWidget#view-switch { background: %(surface)s; border: 1px solid %(line)s; border-radius: 10px; }
+QWidget#startup-root QPushButton#switch-btn { min-height: 40px; padding: 0 20px; border: none; border-radius: 7px; background: transparent; color: %(muted)s; font-size: 17px; font-weight: 600; }
+QWidget#startup-root QPushButton#switch-btn:hover { background: %(blue_tint)s; color: %(blue)s; }
+QWidget#startup-root QPushButton#switch-btn:checked { background: %(blue)s; color: white; }
+QWidget#startup-root QWidget#rviz-placeholder { background: %(surface)s; border: 1px solid %(line)s; border-radius: 16px; }
+QWidget#startup-root QLabel#rviz-placeholder-label { color: %(muted)s; font-size: 26px; font-weight: 700; }
 """ % PALETTE
 
 TEXT = dict(checking='Đang kiểm tra', online='Hoạt động', offline='Mất kết nối',
