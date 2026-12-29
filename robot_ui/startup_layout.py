@@ -55,7 +55,12 @@ from yumi_connection_dialog_full_duplex import YumiConnectionDialog, YUMI_ACTION
 from rviz_minimize import RvizMinimizeWidget, RvizConfig
 from language_dialog import LanguageDialog
 from language_config import get_language
-from process_manager import ProcessManager
+from controller_dialog import (
+    ControllerSelectorDialog,
+    get_selected_controller_id,
+    get_selected_controller_info,
+    set_selected_controller_id,
+)
 from hindsight_lifecycle import HindsightLifecycle
 
 # ── Global relocalization tuning constants ──────────────────────────────────
@@ -235,7 +240,6 @@ class RobotUI(QMainWindow):
         self.hindsight = HindsightLifecycle(changed=self.learning_status.emit)
         self.learning_status.connect(self._update_learning_status)
         QApplication.instance().aboutToQuit.connect(self.hindsight.stop)
-        self.process_mgr = ProcessManager()
         self.localization_worker = None
         self.localization_thread = None
         self._learning_state = 'checking'
@@ -1145,14 +1149,65 @@ class RobotUI(QMainWindow):
         self._render_learning_status()
         if hasattr(self, '_map_window') and self._map_window is not None:
             self._map_window.setWindowTitle(t['map'])
+        ctrl = get_selected_controller_info()
+        self.btn_dev.setToolTip(f"Controller: {ctrl['name']}")
         self._conversation.set_language(language)
 
     def open_developer_mode(self):
-        self.log('Đang mở chế độ Developer')
-        self.process_mgr.launch_terminal(
-            f'cd {shlex.quote(str(SOURCE_PATH))} && source setup_yumi.bash && claude; exec bash',
-            'Developer Mode',
-        )
+        dialog = ControllerSelectorDialog(self)
+        if not dialog.exec():
+            return
+        old_id = get_selected_controller_id()
+        new_id = dialog.get_selected_controller_id()
+        try:
+            set_selected_controller_id(new_id)
+        except (OSError, ValueError) as exc:
+            warning_dialog(self, 'Không thể lưu controller', str(exc))
+            return
+        ctrl = get_selected_controller_info(new_id)
+        self.btn_dev.setToolTip(f"Controller: {ctrl['name']}")
+        self.log(f"Đã chọn controller Nav2: {ctrl['name']} ({ctrl['params_path'].name})")
+        if self._is_nav2_active():
+            if new_id == old_id:
+                self.log('Controller này đã được chọn trước đó.')
+                return
+            lang = get_language()
+            title = 'Restart Nav2' if lang == 'en' else 'Khởi động lại Nav2'
+            body = (
+                f"Controller changed to {ctrl['name']}.\nRestart Nav2 now to apply?"
+                if lang == 'en' else
+                f"Đã đổi sang {ctrl['name']}.\nBạn có muốn tự tắt và bật lại Nav2 ngay để áp dụng?"
+            )
+            if confirm_dialog(self, title, body):
+                if self._navigation_busy() or self._docking_busy() or self._mission_busy():
+                    warning_dialog(
+                        self,
+                        'Robot đang bận',
+                        'Hãy bấm DỪNG và chờ hủy hành trình/docking trước khi khởi động lại Nav2. Lựa chọn controller đã được lưu.',
+                    )
+                    return
+                self._restart_nav2_for_controller()
+            else:
+                self.log('Đã lưu controller mới; sẽ áp dụng ở lần bật Nav2 tiếp theo.')
+        else:
+            self.log('Đã lưu controller mới; sẽ dùng khi bật Nav2.')
+
+    def _restart_nav2_for_controller(self):
+        self.log('Đang tắt Nav2 để áp dụng controller mới...')
+        self.stop_nav2()
+        QTimer.singleShot(500, lambda: self._wait_and_start_nav2(15))
+
+    def _wait_and_start_nav2(self, attempts):
+        if self._closing or self._closed:
+            return
+        if not self._is_nav2_active():
+            self.log('Nav2 đã tắt xong; đang bật lại với controller mới...')
+            self.start_nav2()
+            return
+        if attempts <= 0:
+            self.log('Nav2 vẫn chưa tắt hoàn toàn. Hãy bấm Bật Nav2 và RViz thủ công sau khi tiến trình dừng.')
+            return
+        QTimer.singleShot(500, lambda: self._wait_and_start_nav2(attempts - 1))
 
     def _arbiter_callback(self, msg):
         try:
@@ -1313,15 +1368,20 @@ class RobotUI(QMainWindow):
             self.log('Không thể bật Nav2: ' + setup_error)
             return
         try:
+            ctrl = get_selected_controller_info()
+            params_path = ctrl['params_path']
+            if not params_path.is_file():
+                self.log(f'Không tìm thấy file cấu hình controller: {params_path}')
+                return
             arguments = self._nav2_hardware_arguments()
             self._nav_process = MappingProcess(shell_source_workspace(
-                robot_command('nav2_command', map=get_current_map_path()) + arguments))
+                robot_command('nav2_command', map=get_current_map_path(), params_file=str(params_path)) + arguments))
             if not SETTINGS['nav2_opens_rviz']:
                 self._rviz_process = MappingProcess(shell_source_workspace(SETTINGS['rviz_command']))
             self._allow_pose_save = False
             QTimer.singleShot(1000, self.restore_last_robot_pose)
             self._show_main_view('rviz')
-            self.log('Đã yêu cầu bật phần cứng còn thiếu, Nav2 và RViz. Đang chờ khôi phục vị trí cũ hoặc đặt lại trong RViz.')
+            self.log(f"Đã yêu cầu bật phần cứng còn thiếu, Nav2 ({ctrl['name']}) và RViz. Đang chờ khôi phục vị trí cũ hoặc đặt lại trong RViz.")
         except Exception as exc:
             self.log(f'Không thể khởi chạy Nav2/RViz: {exc}')
 
@@ -1375,7 +1435,6 @@ class RobotUI(QMainWindow):
             self._rviz_view.shutdown()
         self._conversation.shutdown()
         self.hindsight.stop()
-        self.process_mgr.cleanup_all()
         for timer in (self._ros_spin_timer, self.status_timer, self.clock_timer, self._reestimate_pulse_timer):
             timer.stop()
         self._closed = True

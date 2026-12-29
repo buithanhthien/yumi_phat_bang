@@ -47,5 +47,6 @@ def shell_source_workspace(command):
 
 
 def robot_command(key, **values):
-    params = {'workspace': SOURCE_PATH, **values}
+    default_params = str(Path(SOURCE_PATH) / 'src/yumi_robot_pkg/config/nav2_gostraight.yaml')
+    params = {'workspace': SOURCE_PATH, 'params_file': default_params, **values}
     return SETTINGS[key].format(**{k: shlex.quote(str(v)) for k, v in params.items()})
