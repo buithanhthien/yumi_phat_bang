@@ -5,8 +5,9 @@ import numpy as np
 import pytest
 
 from yumi_apriltag_real import predock_store
-from yumi_apriltag_real.dock_geometry import (TagEstimator, compose, dock_error, off_body,
+from yumi_apriltag_real.dock_geometry import (TagEstimator, before_wall, compose, dock_error, in_lane, off_body,
                                               relative, standoff, tag_bearing, tag_stays_visible, turned_back)
+from yumi_apriltag_real.obstacle_wait import ObstacleWait
 from yumi_apriltag_real.quintic import (PlanningError, plan_quintic, rotation_collision,
                                         swept_collision)
 from yumi_apriltag_real.tracker import TrajectoryTracker, TurnPulses
@@ -156,3 +157,35 @@ def test_estimator_restarts_from_a_real_measurement():
     for _ in range(11):
         tag.add(moved, 0.8)
     assert tag.pose == pytest.approx(moved) and not tag.ready
+
+
+@pytest.mark.parametrize('blocked,verdict,when', [
+    (lambda t: t < 15, 'GO', 20),                       # di khoi luc 15 s: dem du 5 s roi lui
+    (lambda t: t < 15 or 18 < t < 21, 'GO', 26),        # buoc lai khi dang dem: dem lai tu dau
+    (lambda t: t < 298, 'GO', 303),                     # het 5 phut khi dang dem: van dem cho xong
+    (lambda t: True, 'GIVE_UP', 300),                   # khong di: 5 phut moi bo
+])
+def test_waits_until_the_way_has_stayed_clear(blocked, verdict, when):
+    patience, t, said = ObstacleWait(0.0, 5.0, 300.0), 0.0, 'STAY'
+    while said == 'STAY':
+        t += 0.05
+        said = patience.look(t, blocked(t))
+    assert said == verdict and t == pytest.approx(when, abs=0.11)
+
+
+def test_lane_is_the_strip_in_front_of_the_tag():
+    """Vat trong dai nay thi lui kieu nao cung vuong; nam ngoai, vd. canh ban, thi lui thang la tranh duoc."""
+    for distance, lateral, inside in ((0.1, 0.0, True), (0.9, 0.37, True), (0.5, -0.37, True), (0.5, 0.39, False)):
+        spot = compose(TAG, {'x': distance, 'y': lateral, 'yaw': 0.0})
+        assert in_lane((spot['x'], spot['y']), TAG, 0.38) is inside
+
+
+@pytest.mark.parametrize('yaw', [0.0, 0.35])
+def test_a_person_in_front_of_the_wall_is_not_the_wall(yaw):
+    """Chua thay tag: sau xe chi co tuong, ke ca khi dung cheo, thi di tim. Co chan nguoi truoc tuong thi cho."""
+    base = {'x': 0.0, 'y': 0.0, 'yaw': yaw}
+    wall = np.column_stack((np.full(300, -1.5), np.linspace(-1.5, 1.5, 300)))
+    leg = np.array([(p['x'], p['y']) for p in (compose(base, {'x': -0.9, 'y': y, 'yaw': 0.0}) for y in (0.2, 0.22, 0.24))])
+    assert before_wall(base, wall, 0.515, 0.35) is None
+    assert before_wall(base, np.vstack((wall, leg)), 0.515, 0.35) >= len(wall)
+    assert before_wall(base, np.empty((0, 2)), 0.515, 0.35) is None

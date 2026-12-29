@@ -56,6 +56,27 @@ def off_body(points, half_length, half_width):
     return points[(np.abs(points[:, 0]) >= half_length) | (np.abs(points[:, 1]) >= half_width)]
 
 
+def in_lane(point, tag, reach):
+    """Diem (x, y) co nam trong dai thang truoc tag, moi ben rong reach, ma lui kieu nao cung phai di qua khong."""
+    return abs(relative(tag, {'x': point[0], 'y': point[1], 'yaw': 0.0})['y']) < reach
+
+
+def before_wall(base, points, half_length, half_width, gap=0.25):
+    """Chi so diem gan duoi xe nhat nam TRUOC tuong, None neu sau xe chi co tuong.
+
+    Dung khi chua thay tag nen chua biet dich: nhin thang ra sau trong be ngang than xe. Tuong la mat xa nhat, trai
+    het be ngang; vat nao gan hon tuong qua gap thi co the la nguoi dang dung che tag.
+    """
+    c, s = cos(base['yaw']), sin(base['yaw'])
+    d = points - (base['x'], base['y'])
+    back = -d @ (c, s)
+    behind = (back > half_length) & (np.abs(d @ (-s, c)) < half_width)
+    if not behind.any():
+        return None
+    near = np.flatnonzero(behind & (back < np.percentile(back[behind], 80) - gap))
+    return int(near[back[near].argmin()]) if len(near) >= 3 else None
+
+
 def tag_bearing(base, tag, camera):
     """(goc cua tag so voi truc nhin camera, khoang cach). camera: tu the trong base_link."""
     eye = compose(base, camera)

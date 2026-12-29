@@ -63,7 +63,7 @@ def start(context):
         actions.append(Node(package='rviz2', executable='rviz2', arguments=['-d', rviz_file]))
     if 'start_camera' in on:
         actions.append(include(SHARE, 'camera.launch.py', measured_file=v['measured_file'],
-                               gui='false'))
+                               depth=settings.uses_depth(v['docking_file']), gui='false'))
     # Nav2 do noi khac mo (robot_ui) thi launch nay chi co phan docking: dock_node chet thi thoat luon,
     # de robot_ui bao loi. Con neu launch nay mo ca robot va Nav2 thi khong duoc keo chung chet theo.
     actions.append(Node(package='yumi_apriltag_real', executable='dock_node', output='screen',

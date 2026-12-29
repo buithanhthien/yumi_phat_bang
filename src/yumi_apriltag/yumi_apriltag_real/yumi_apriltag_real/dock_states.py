@@ -2,7 +2,8 @@
 
 STATES = {'IDLE': 'Sẵn sàng', 'NAVIGATE': 'Nav2 đang đưa xe tới pre-dock',
           'SEARCH': 'Đang tìm tag', 'FACE': 'Đang quay đuôi vào tường',
-          'REVERSE': 'Đang lùi vào dock', 'ALIGN': 'Đang cân góc và kiểm tra',
+          'REVERSE': 'Đang lùi vào dock', 'WAIT': 'Đang chờ vật cản rời đi',
+          'ALIGN': 'Đang cân góc và kiểm tra',
           'DOCKED': 'Đã dock', 'FAILED': 'Không dock được', 'CANCELLED': 'Đã hủy'}
 RESTING = ('IDLE', 'DOCKED', 'FAILED', 'CANCELLED')     # xe khong chay theo lenh docking
 LEDS = (('DOCKED', '#2ecc71', 'đã dock'), ('WAIT', '#f2c230', 'chưa dock'),

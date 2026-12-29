@@ -3,7 +3,7 @@
 Bat dau: ros2 service call /dock/start std_srvs/srv/Trigger
          hoac gui PoseStamped (frame map) vao /dock/start_from de tu chon cho pre-dock
 Huy:     ros2 service call /dock/cancel std_srvs/srv/Trigger
-Xem:     ros2 topic echo /dock/state   (NAVIGATE, SEARCH, FACE, REVERSE, ALIGN, DOCKED, FAILED...)
+Xem:     ros2 topic echo /dock/state   (NAVIGATE, SEARCH, FACE, REVERSE, WAIT, ALIGN, DOCKED, FAILED...)
          /dock/status: JSON {clock, state, attempt, max_attempts, text, reason}, cua so docking doc cai nay
 """
 import json
@@ -23,19 +23,21 @@ from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from rclpy.time import Time
-from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import CameraInfo, Image, LaserScan
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
-from yumi_apriltag_real.dock_geometry import (TagEstimator, compose, dock_error, off_body,
+from yumi_apriltag_real.depth_scan import DepthScan, scaled, to_metres
+from yumi_apriltag_real.dock_geometry import (TagEstimator, before_wall, compose, dock_error, in_lane, off_body,
                                               relative, standoff, tag_bearing, tag_stays_visible, turned_back, yaw_of)
 from yumi_apriltag_real.goal_tolerance import GoalTolerance
+from yumi_apriltag_real.obstacle_wait import ObstacleWait
 from yumi_apriltag_real.quintic import (PlanningError, plan_quintic, rotation_collision,
                                         swept_collision)
 from yumi_apriltag_real.tag_geometry import matrix, wrap
 from yumi_apriltag_real.tracker import TrajectoryTracker, TurnPulses, terminal_yaw_rate
 
-MOVING = ('SEARCH', 'FACE', 'REVERSE', 'ALIGN')
+MOVING = ('SEARCH', 'FACE', 'REVERSE', 'WAIT', 'ALIGN')
 DONE = ('DOCKED', 'FAILED', 'CANCELLED')
 PERIOD = 0.05
 STILL = 0.6                  # s: cho xe dung han truoc khi do lai
@@ -67,6 +69,10 @@ class DockNode(Node):
         self.base = self.base_stamp = None      # base_link trong odom
         self.obstacles = np.empty((0, 2))       # diem lidar trong odom
         self.scan_stamp = None
+        self.low = np.empty((0, 2))             # diem camera do sau thay, trong odom. None = chua du anh
+        self.low_stamp, self.missing = None, 0.0    # missing: phan anh khong do duoc do sau
+        self.depth = None                       # DepthScan, dung khi co anh dau tien
+        self.depth_info = None
         self.tag = TagEstimator()
         self.tag_seen = None                    # luc thay tag gan nhat
         self.tag_stamp = None
@@ -75,6 +81,8 @@ class DockNode(Node):
         self.tolerance = GoalTolerance(self, ARRIVED)
         self.known_tag_map = None               # vi tri tag tren map, do duoc bang camera
         self.chosen = None                      # pre-dock nguoi dung chon (map); None = chuan
+        self.path = None                        # duong lui cua lan thu nay, None = chua lap duoc duong nao
+        self.foot_room = 0.0                    # chua them moi ben duong lui cho ban chan, xem follow()
         self.speed, self.pulses = [0.0, 0.0], TurnPulses()
         self.log = None                         # file so lieu cua lan bam DOCK
         self.clock_ahead = 0.0                  # mo phong khong co wheel_topic nen luon la 0
@@ -94,6 +102,12 @@ class DockNode(Node):
                                  qos_profile_sensor_data)
         self.create_subscription(LaserScan, self.p('scan_topic'), self.on_scan,
                                  qos_profile_sensor_data)
+        if self.p('depth.use'):
+            topic = self.p('depth.topic')
+            self.create_subscription(CameraInfo, f'{topic}/camera_info', self.on_depth_info,
+                                     qos_profile_sensor_data)
+            self.create_subscription(Image, f'{topic}/image_rect_raw', self.on_depth,
+                                     qos_profile_sensor_data)
         self.create_subscription(PoseStamped, '/dock/start_from', self.on_start_from, 1)
         self.create_service(Trigger, '/dock/start', self.on_start)
         self.create_service(Trigger, '/dock/cancel', self.on_cancel)
@@ -152,7 +166,7 @@ class DockNode(Node):
         if self.log is None or self.base is None:
             return
         tag = self.tag.pose
-        numbers = (self.now(), v, w, *self.base.values(), *tag.values(), self.clock_ahead)
+        numbers = (self.now(), v, w, *self.base.values(), *tag.values(), self.clock_ahead, self.missing)
         self.log.write(','.join((self.state, str(self.attempt), *(f'{x:.4f}' for x in numbers))) + '\n')
 
     def open_log(self):
@@ -161,7 +175,7 @@ class DockNode(Node):
         if self.log:
             self.log.close()
         self.log = open(os.path.join(folder, time.strftime('%Y%m%d_%H%M%S.csv')), 'w', buffering=1)
-        self.log.write('state,attempt,t,cmd_v,cmd_w,x,y,yaw,tag_x,tag_y,tag_yaw,clock_ahead\n')
+        self.log.write('state,attempt,t,cmd_v,cmd_w,x,y,yaw,tag_x,tag_y,tag_yaw,clock_ahead,depth_missing\n')
 
     def halt(self):
         self.speed = [0.0, 0.0]
@@ -180,7 +194,7 @@ class DockNode(Node):
         self.base_stamp = self.now()
 
     def scan_transforms(self, header):
-        """(lidar -> base_link, base_link -> odom) dung luc quet, dang ma tran.
+        """(cam bien -> base_link, base_link -> odom) dung luc do, dang ma tran.
 
         TF do chua ve kip thi lay TF moi nhat (xe chay cham, lech vai mm).
         """
@@ -200,12 +214,33 @@ class DockNode(Node):
         a = msg.angle_min + np.arange(len(r)) * msg.angle_increment
         ok = np.isfinite(r) & (r > msg.range_min) & (r < min(msg.range_max, 4.0))
         local = np.column_stack((r[ok] * np.cos(a[ok]), r[ok] * np.sin(a[ok])))
-        on_robot, on_floor = ((m[:2, :2].T, m[:2, 3]) for m in frames)
+        on_robot = frames[0]
+        self.obstacles = self.to_odom(local @ on_robot[:2, :2].T + on_robot[:2, 3], frames[1])
+        self.scan_stamp = self.now()
+
+    def to_odom(self, points, on_floor):
+        """Diem trong base_link -> odom, bo cac diem nam trong than xe."""
         inside = self.p('footprint.self_depth')
-        points = off_body(local @ on_robot[0] + on_robot[1],
-                          self.p('footprint.half_length') - inside,
+        points = off_body(points, self.p('footprint.half_length') - inside,
                           self.p('footprint.half_width') - inside)
-        self.obstacles, self.scan_stamp = points @ on_floor[0] + on_floor[1], self.now()
+        return points @ on_floor[:2, :2].T + on_floor[:2, 3]
+
+    def on_depth_info(self, msg):
+        self.depth_info = msg
+
+    def on_depth(self, msg):
+        """Anh do sau -> diem cac vat thap, nhu co them mot lidar nhin sat san. Chi tinh luc dang docking."""
+        info = self.depth_info
+        frames = self.scan_transforms(msg.header) if info and self.state in MOVING else None
+        if frames is None:
+            return
+        if self.depth is None:
+            limits = (self.p(f'depth.{name}') for name in ('floor', 'clear', 'slope'))
+            self.depth = DepthScan(scaled(info, msg), frames[0], *limits)
+        seen = self.depth.add(to_metres(msg.data, msg.width, msg.height, msg.step, msg.encoding))
+        if seen:
+            self.low, self.missing = self.to_odom(seen[0], frames[1]), seen[1]
+            self.low_stamp = self.now()
 
     def on_detections(self, msg):
         if msg.detections and self.state in MOVING:
@@ -366,6 +401,9 @@ class DockNode(Node):
         self.tag.reset()
         self.tag_seen, self.fresh_after = None, self.now()
         self.search_yaw, self.sweep = None, [1, -1, 0]
+        self.path, self.foot_room = None, 0.0
+        if self.p('depth.use'):                 # anh cu cua lan truoc khong tinh; cho 1 s de co anh moi
+            self.low, self.low_stamp, self.depth = None, self.now(), None
         self.enter('SEARCH', 'đứng yên nhìn tag, không thấy thì xoay 30° mỗi bên')
 
     # ---------- vong lap 20 Hz ----------
@@ -377,14 +415,26 @@ class DockNode(Node):
         if self.state not in MOVING:
             return
         now = self.now()
-        for name, stamp in (('odom', self.base_stamp), ('lidar', self.scan_stamp)):
-            if stamp is None or now - stamp > 1.0:
-                return self.fail(f'mất dữ liệu {name}')
-        if self.state != 'REVERSE' and now - self.since > self.p('turn_timeout'):
+        self.blind = self.why_blind(now)
+        if self.blind and self.state not in ('REVERSE', 'WAIT'):
+            return self.fail(self.blind)
+        if self.state not in ('REVERSE', 'WAIT') and now - self.since > self.p('turn_timeout'):
             return self.fail('xoay quá lâu, bánh có thể đứng im vì lệnh quá nhỏ (xem min_angular_speed)')
         self.measured = self.read_tag()
         self.visible = self.tag_seen is not None and now - self.tag_seen < self.p('tag_timeout')
         getattr(self, self.state.lower())()
+
+    def why_blind(self, now):
+        """Vi sao luc nay khong biet duong co trong khong, '' neu biet. Khong thay gi khac voi thay trong."""
+        sources = [('odom', self.base_stamp), ('lidar', self.scan_stamp)]
+        if self.p('depth.use'):
+            sources.append(('độ sâu camera', self.low_stamp))
+        for name, stamp in sources:
+            if stamp is None or now - stamp > 1.0:
+                return f'mất dữ liệu {name}'
+        if self.state in ('REVERSE', 'WAIT') and self.missing > self.p('depth.max_missing'):
+            return f'camera bị che, {self.missing:.0%} ảnh không đo được độ sâu'
+        return ''
 
     def watch_docked(self):
         """Xe bi lai di noi khac thi khong con la da dock."""
@@ -398,7 +448,7 @@ class DockNode(Node):
         if abs(error) < self.p('turn_early'):       # banh con quay them mot chut sau lenh dung
             self.halt()
             return True
-        self.blocker = rotation_collision(self.base, error, self.obstacles, **self.limits(0.0))
+        self.blocker = self.first_hit(rotation_collision, self.base, error, **self.limits(0.0))
         if self.blocker:
             self.halt()
             return None
@@ -409,13 +459,15 @@ class DockNode(Node):
     def search(self):
         if self.visible or self.tag.count:
             self.drive(0.0, 0.0)            # thay tag: dung lai va gom du so do
-            if self.tag.ready and self.visible and not any(self.speed):
+            if self.tag.ready and self.visible and self.low is not None and not any(self.speed):
                 self.remember_tag()
                 gap, lateral, yaw = dock_error(self.base, self.tag.pose, self.p('tail_offset'))
                 seen = f'thấy tag: cách tường {gap:.2f} m, lệch {lateral:+.2f} m, xoay {degrees(yaw):+.0f}°. '
                 refused = self.plan()
                 if not refused:
                     return self.follow(seen)
+                if self.must_wait():
+                    return self.hold(self.where(self.blocker))
                 return self.enter('FACE', f'{seen}Chưa lùi được từ đây vì {refused}. '
                                           'Quay đuôi thẳng vào tường rồi lập lại')
             if not self.visible and self.now() - (self.tag_seen or self.since) > 1.0:
@@ -423,6 +475,8 @@ class DockNode(Node):
             return
         if self.now() - self.since < 1.5:
             return self.halt()
+        if self.hidden():
+            return self.hold(self.where(self.blocker))
         if self.search_yaw is None:
             self.search_yaw = self.base['yaw']
         if not self.sweep:
@@ -451,12 +505,28 @@ class DockNode(Node):
             return self.fail(f'không quay đuôi vào tường được: {self.where(self.blocker)}')
         if done:
             refused = self.plan()
-            if refused:
-                return self.fail(f'không lùi được: {refused}')
-            self.follow()
+            if not refused:
+                return self.follow()
+            if self.must_wait():
+                return self.hold(self.where(self.blocker))
+            self.fail(f'không lùi được: {refused}')
 
     def follow(self, seen=''):
-        self.enter('REVERSE', f'{seen}Lùi {self.path.length:.2f} m theo đường bậc 5')
+        """Bat dau lui theo self.path.
+
+        Lidar chi thay ong chan, con mui giay tho ra truoc no khoang 15 cm, va o sat hai goc duoi thi camera
+        khong thay. Nen ai buoc toi canh duong lui sau luc nay thi xe cung cho. Vat da nam san o do tu truoc,
+        vd. cai tu, thi khong tinh.
+        """
+        room, size = self.p('footprint.foot_room'), self.limits()
+        beside = swept_collision(self.path, self.obstacles, start_distance=self.along(),
+                                 **{**size, 'half_width': size['half_width'] + room})
+        self.foot_room = 0.0 if beside else room
+        self.enter('REVERSE', f'{seen}Lùi {self.path.length - self.along():.2f} m theo đường bậc 5')
+
+    def along(self):
+        """Da di duoc bao nhieu met tren duong lui."""
+        return float(self.path.distance[self.tracker.index])
 
     def where(self, point):
         """Vat can nam dau so voi xe, de nguoi dung nhin ra ngoai la thay."""
@@ -464,11 +534,21 @@ class DockNode(Node):
         c, s = cos(self.base['yaw']), sin(self.base['yaw'])
         ahead, left = c * dx + s * dy, -s * dx + c * dy
         return (f'vướng vật cản cách tâm xe {abs(ahead):.2f} m về {"trước" if ahead > 0 else "sau"}, '
-                f'{abs(left):.2f} m bên {"trái" if left > 0 else "phải"}')
+                f'{abs(left):.2f} m bên {"trái" if left > 0 else "phải"} ({self.seen_by} thấy)')
+
+    def first_hit(self, check, *args, room=0.0, **size):
+        """Vat can dau tien ma lidar hoac camera do sau thay, None neu ca hai deu thay trong."""
+        wide = {**size, 'half_width': size['half_width'] + room}
+        for name, points, box in (('lidar', self.obstacles, wide), ('camera', self.low, size)):
+            hit = check(*args, points, **box)
+            if hit:
+                self.seen_by = name
+                return hit
+        return None
 
     def plan(self):
         """Lap duong bac 5 tu cho dang dung toi dock. '' neu co duong moi, khong thi ly do."""
-        tag = self.tag.pose
+        self.blocker, tag = None, self.tag.pose
         goal = standoff(tag, self.p('dock_gap'), self.p('tail_offset'))
         names = ('max_lateral', 'max_heading', 'max_curvature', 'max_distance')
         try:
@@ -479,7 +559,7 @@ class DockNode(Node):
         if not tag_stays_visible(path, tag, self.camera, self.p('view_limit'),
                                  self.p('tag_half_width')):
             return 'đường lùi sẽ làm tag ra khỏi ảnh'
-        self.blocker = swept_collision(path, self.obstacles, **self.limits())
+        self.blocker = self.first_hit(swept_collision, path, room=self.foot_room, **self.limits())
         if self.blocker:
             return f'đường lùi {self.where(self.blocker)}'
         self.path, self.planned_tag, self.planned_at = path, tag, dict(self.base)
@@ -489,6 +569,8 @@ class DockNode(Node):
         return ''
 
     def reverse(self):
+        if self.blind:
+            return self.hold(self.blind)
         # Mat tag thoang qua thi van bam duong da lap, chay cham lai. Mat lau moi dung.
         if not self.visible and self.now() - self.tag_seen > self.p('lost_timeout'):
             return self.fail('mất tag')
@@ -497,19 +579,17 @@ class DockNode(Node):
         old = self.planned_tag
         tag = self.tag.pose if self.tag.ready else old
         moved = hypot(self.base['x'] - self.planned_at['x'], self.base['y'] - self.planned_at['y'])
-        remaining = self.path.length - float(self.path.distance[self.tracker.index])
+        remaining = self.path.length - self.along()
         # Lai gan, tag doc chinh xac hon: neu dich doi thi noi lai duong bac 5 tu cho dang dung.
         a, b = (standoff(t, self.p('dock_gap'), self.p('tail_offset')) for t in (tag, old))
         shift = hypot(a['x'] - b['x'], a['y'] - b['y'])
         if self.visible and moved > 0.10 and remaining > 0.15 and (
                 shift > 0.004 or abs(wrap(a['yaw'] - b['yaw'])) > 0.01):
             self.plan()
-        along = float(self.path.distance[self.tracker.index])
-        self.blocker = swept_collision(self.path, self.obstacles, start_distance=along,
-                                       **self.limits(0.0))
+        self.blocker = self.first_hit(swept_collision, self.path, start_distance=self.along(),
+                                      room=self.foot_room, **self.limits(0.0))
         if self.blocker:
-            self.halt()
-            return self.fail(f'đang lùi thì {self.where(self.blocker)}')
+            return self.hold(self.where(self.blocker))
         gap, lateral, yaw = dock_error(self.base, tag, self.p('tail_offset'))
         if gap <= self.p('dock_gap') + self.p('stop_early'):
             self.drive(0.0, 0.0)
@@ -529,6 +609,52 @@ class DockNode(Node):
             refused = self.plan()
             return self.fail(f'lệch khỏi đường lùi, {refused}') if refused else None
         self.drive(-u.speed, u.omega)
+
+    # ---------- gap vat can ----------
+    def must_wait(self):
+        """plan() vua tu choi: dung cho vat can di khoi (True), hay bo lan thu nay de lui tu cho khac (False)?
+
+        Da co duong trong roi moi vuong thi la vat vua toi, vd. chan nguoi: cho. Chua co duong nao thi chi cho khi
+        no nam ngay truoc dock. Nam lech ra ngoai, vd. canh ban, thi lan sau lui thang tu truoc tag la tranh duoc.
+        """
+        if self.path is None:
+            reach = self.p('footprint.half_width') + self.p('footprint.margin')
+            return self.blocker is not None and in_lane(self.blocker, self.tag.pose, reach)
+        # Khong lap lai duoc duong moi, vd. con qua gan dock, thi xet duong dang di do.
+        self.blocker = self.first_hit(swept_collision, self.path, start_distance=self.along(),
+                                      room=self.foot_room, **self.limits())
+        return self.blocker is not None
+
+    def hidden(self):
+        """Chua thay tag ma sau duoi co vat dung truoc tuong: co the no dang che tag."""
+        spot = before_wall(self.base, np.vstack((self.obstacles, self.low)),
+                           self.p('footprint.half_length'), self.p('footprint.half_width'))
+        self.blocker = None
+        if spot is not None:
+            low = spot - len(self.obstacles)
+            self.blocker, self.seen_by = (self.obstacles[spot], 'lidar') if low < 0 else (self.low[low], 'camera')
+        return self.blocker is not None
+
+    def hold(self, why):
+        self.halt()
+        clear = self.p('clear_time')
+        self.patience = ObstacleWait(self.now(), clear, self.p('wait_timeout'))
+        self.enter('WAIT', f'{why}. Đứng yên, đường trống đủ {clear:g} giây thì lùi tiếp')
+
+    def wait(self):
+        """Dung yen cho vat can di khoi, roi lui tiep tu cho dang dung. Khong thay duong thi coi nhu con vuong."""
+        self.halt()
+        blocked = self.blind or (self.plan() and self.must_wait() if self.tag.ready else self.hidden())
+        verdict = self.patience.look(self.now(), bool(blocked))
+        if verdict == 'GIVE_UP':
+            self.reason = self.blind or self.where(self.blocker)
+            self.enter('FAILED', f'đã chờ {self.p("wait_timeout") / 60:g} phút, vẫn {self.reason}')
+        elif verdict == 'GO' and self.path is not None:
+            self.follow('Đường đã trống. ')
+        elif verdict == 'GO' and self.tag.ready:
+            self.enter('FACE', 'Đường đã trống. Quay đuôi thẳng vào tường rồi lập đường')
+        elif verdict == 'GO':
+            self.arrived()                      # vat che tag da di: tim tag lai tu dau
 
     def stand_still(self):
         """Dung han roi do lai tag tu dau. Bo cac anh chup luc xe con troi theo da."""

@@ -60,6 +60,12 @@ def running(*programs):
     return False
 
 
+def uses_depth(docking_file):
+    """'true' neu docking.yaml bao dung do sau cua camera: camera va dock_node cung theo mot cong tac nay."""
+    data = yaml.safe_load(Path(docking_file).read_text(encoding='utf-8'))
+    return str(bool(data['/**']['ros__parameters']['depth.use'])).lower()
+
+
 def number(path, data, group, name):
     value = (data.get(group) or {}).get(name)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):

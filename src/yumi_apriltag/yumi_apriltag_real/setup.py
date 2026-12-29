@@ -25,6 +25,7 @@ setup(
         'dock_panel = yumi_apriltag_real.dock_panel:main',
         'tag_view = yumi_apriltag_real.wasd_view:main',
         'measure = yumi_apriltag_real.measure:main',
+        'depth_check = yumi_apriltag_real.depth_check:main',
         'tag_target = yumi_apriltag_real.tag_target:main',
     ]},
 )

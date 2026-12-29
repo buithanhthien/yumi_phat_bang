@@ -22,6 +22,7 @@ bạn đo bằng thước ──> measured.yaml ─┬─> camera nằm đâu tr
 |---|---|---|
 | `ros2 launch yumi_apriltag_real camera.launch.py` | mở camera, nhận diện tag, cửa sổ xem | không |
 | `ros2 run yumi_apriltag_real measure` | đo tag 30 lần, in số trung bình | không |
+| `ros2 run yumi_apriltag_real depth_check` | xem độ sâu của camera đang thấy gì sau xe, camera có bị chúc không | không |
 | `ros2 launch yumi_apriltag_real docking_real.launch.py` | robot, AMCL, Nav2, camera, cửa sổ docking, khi không mở `robot_ui` | có, khi bấm DOCK |
 | `ros2 launch yumi_apriltag_real window.launch.py` | mở lại cửa sổ docking nếu lỡ đóng, hoặc mở trên laptop | có, khi bấm DOCK |
 
@@ -223,6 +224,26 @@ $$x\ \text{mới} = x + (x_{\text{đúng}} - x_{\text{đọc}}), \quad \text{là
 
 **4c. Kiểm tra.** Lưu đủ sáu số, chạy lại launch, đặt xe ở $d = 1{,}0$ m. Mỗi trục lệch dưới 2 cm là đạt.
 
+**4d. Kiểm tra độ sâu.** Độ sâu dùng để thấy vật thấp trên đường lùi (mũi giày, hộp), xem mục
+[Chờ vật cản](#chờ-vật-cản). Giữ `camera.launch.py` đang chạy, xe đứng yên cách tường 1,0 m, sàn sau xe trống, rồi mở terminal thứ hai:
+
+```bash
+ros2 run yumi_apriltag_real depth_check
+```
+
+```
+15 ảnh/s | không đo được  6% | sàn cao +0.3 cm, camera chúc 0.8°, nghiêng -0.2° (khai đúng là pitch: 0.014, roll: -0.003) | vật gần nhất: cách đuôi 1.00 m, ...
+```
+
+| Làm gì | Phải thấy | Nếu khác |
+|---|---|---|
+| sàn trống | vật gần nhất chính là tường, đúng khoảng cách đo bằng thước | sàn bị nhận nhầm là vật: sửa `pitch`, `roll` theo dòng in ra, hoặc tăng `depth.clear` |
+| đặt hộp cao 8 tới 10 cm cách đuôi 0,4 m | vật gần nhất: cách đuôi 0,40 m, đúng bên | xem lại `camera.x`, `camera.y` |
+| đẩy xe lại gần tường 0,2 m | "không đo được" vẫn dưới 30% | cao hơn thì tăng `depth.max_missing`, để xe không tưởng camera bị che |
+| `ros2 topic hz /detections` | vẫn gần 30 Hz như khi `depth:=false` | tụt nhiều thì máy hoặc cổng USB không đủ sức: đặt `depth.use: false` và báo lại |
+
+Camera chúc hoặc ngóc quá 1,5° thì phải sửa: 3° đã đủ làm một mũi giày cách 1 m trông như nằm sát sàn.
+
 ## Bước 5. Mở cửa sổ docking và lưu pre-dock
 
 Từ bước này xe có động cơ. Để sẵn tay cầm PS2 hoặc nút dừng khẩn.
@@ -297,7 +318,10 @@ Số này chỉ để Nav2 biết đưa xe tới đâu, nên sai vài cm không 
 | "vướng vật cản" mà xung quanh trống | lidar thấy chính thân xe hoặc camera | xem lớp "LiDAR ghep" trong RViz có điểm nào nằm trong khung xe |
 | dock xong lần nào cũng lệch về một bên | `camera.y` hoặc `camera.yaw` sai | làm lại bước 4 |
 | dock xong lần nào cũng xa hoặc gần hơn 20 cm | `camera.x` hoặc `black_edge` sai | làm lại bước 3 rồi bước 4 |
-| "mất dữ liệu odom" hoặc "lidar" | EKF hoặc lidar ngừng phát | `ros2 topic hz /odometry/filtered` và `/merged` |
+| "mất dữ liệu odom" hoặc "lidar" | EKF hoặc lidar ngừng phát. Đang lùi thì xe đứng chờ, có lại dữ liệu và đường trống đủ 5 s thì lùi tiếp | `ros2 topic hz /odometry/filtered` và `/merged` |
+| "mất dữ liệu độ sâu camera" | camera mở mà không bật độ sâu | `ros2 topic hz /camera/camera/depth/image_rect_raw` phải gần 15 Hz; mở lại `camera.launch.py` |
+| "camera bị che, ...% ảnh không đo được độ sâu" | có gì đó sát mắt kính, hoặc sàn, tường quá bóng | lau kính; nếu bình thường số đó đã cao thì tăng `depth.max_missing` |
+| xe CHỜ mãi mà đường trống | dòng chữ ghi vật ở đâu và cảm biến nào thấy. "camera thấy": thường là sàn bị nhận nhầm. "lidar thấy" sát hông xe: có vật vừa được đặt cạnh đường lùi | làm lại bước 4d; dời vật ra xa hơn 15 cm, hoặc bấm HỦY rồi DOCK lại |
 
 ## Cách hoạt động
 
@@ -321,11 +345,12 @@ trả lời tốt ở một tầm khác nhau.
 | `SEARCH` | đứng yên nhìn; không thấy thì xoay 30° mỗi bên | đo được tag 8 lần (khoảng 0,3 s), lập đường và lùi luôn |
 | `FACE` | chỉ khi không lập được đường từ chỗ đang đứng: xoay cho đuôi vuông góc tường rồi lập lại | lệch dưới 0,02 rad |
 | `REVERSE` | lùi theo đường bậc 5, tối đa 0,08 m/s; vừa lùi vừa đo tag để nối lại đường. Mất tag thì bám tiếp đường cũ, chậm lại còn 0,05 m/s | đuôi cách tường 20 cm |
-| `ALIGN` | đứng yên đo lại từ đầu; chỉ khi ngoài sai số mới xoay cho thẳng rồi đo lại, tối đa 3 lần | 5 lần đo liền trong sai số: khoảng cách ±3 cm, lệch ngang ±5 cm, góc ±10° |
+| `WAIT` | có vật trên đường lùi: đứng yên tại chỗ, xem [Chờ vật cản](#chờ-vật-cản) | đường trống đủ 5 s liên tục thì lùi tiếp; vẫn vướng sau 5 phút thì `FAILED` |
+| `ALIGN` | đứng yên đo lại từ đầu; chỉ khi ngoài sai số mới xoay cho thẳng rồi đo lại, tối đa 3 lần | 5 lần đo liền trong sai số: khoảng cách ±3 cm, lệch ngang ±5 cm, góc ±5° |
 | `DOCKED` | dừng | |
-| `FAILED` | dừng | đã thử 10 lần |
+| `FAILED` | dừng | đã thử 10 lần, hoặc đã chờ vật cản 5 phút |
 
-Bước nào hỏng (không thấy tag, mất tag quá 2,5 s, vướng vật cản, dừng lệch) đều tính là một lần thử và quay về
+Bước nào hỏng (không thấy tag, mất tag quá 2,5 s, dừng lệch) đều tính là một lần thử và quay về
 `NAVIGATE`. Khi đã từng thấy tag, lần sau pre-dock được tính từ **vị trí tag camera đo được**, không dùng số khai tay nữa.
 
 Ba phép tính chính:
@@ -353,6 +378,46 @@ Mỗi lần bấm DOCK, số liệu 20 Hz (lệnh, vị trí xe, vị trí tag) 
 
 Trước khi lùi, node kiểm tra hai điều: thân xe quét dọc đường có chạm điểm lidar nào không, và tag có nằm trong góc
 nhìn suốt đường không.
+
+### Chờ vật cản
+
+Gốc là một câu hỏi, hỏi lại 20 lần mỗi giây: **thân xe đi hết đoạn đường còn lại thì có quét trúng vật nào không?** Trúng thì đứng yên
+chờ, không trúng thì lùi. Phần khó là biết vật nằm ở đâu, vì không cảm biến nào thấy hết:
+
+| Vật | Lidar | Độ sâu camera |
+|---|---|---|
+| ống chân, chân ghế | thấy | thấy |
+| mũi giày, hộp thấp dưới tia lidar | không | thấy |
+| vật thấp thò vào sát hai góc đuôi, gần hơn 40 cm | không | không |
+
+Hai cái **cùng gộp vào một phép kiểm tra**: một trong hai thấy vướng là dừng, cả hai thấy trống mới đi. Dòng cuối của bảng thì
+không cảm biến nào thấy, nên dùng một suy luận: mũi giày luôn đi cùng ống chân. Có ống chân **vừa bước tới** cách đường lùi chưa đủ 15 cm
+(`footprint.foot_room`) là chờ luôn. Vật đã nằm sẵn ở đó lúc bắt đầu lùi, ví dụ cái tủ, thì không tính.
+
+![Cách camera tìm vật thấp](docs/do_sau.png)
+
+**Từ ảnh độ sâu ra vật thấp.** Pixel ở cột $u$, dòng $v$ có độ sâu $Z$ thì điểm đó cao hơn sàn
+
+$$h = H - Z\,\frac{v - c_y}{f_y}, \qquad \text{coi là vật khi } h > h_0 + k\,r$$
+
+| Ký hiệu | Nghĩa | Giá trị |
+|---|---|---|
+| $h$ | điểm đó cao hơn sàn bao nhiêu | m |
+| $u, v$ | cột và dòng của pixel trong ảnh, $v$ đếm từ trên xuống | pixel |
+| $H$ | mắt kính cao hơn sàn | 0,095 m |
+| $Z$ | độ sâu camera đo được, dọc theo hướng nhìn | m |
+| $c_y, f_y$ | dòng giữa ảnh và tiêu cự, camera tự gửi | pixel |
+| $r$ | điểm đó cách camera bao xa trên mặt sàn | m |
+| $h_0$ | thấp hơn mức này coi là sàn (`depth.clear`) | 0,03 m |
+| $k$ | cộng thêm cho mỗi mét ra xa, để bù camera gắn hơi chúc (`depth.slope`) | 0,026 = $\tan 1{,}5^\circ$ |
+
+Mỗi dải 2 cột ảnh chỉ giữ **điểm gần nhất** nhô lên khỏi sàn, nên cả ảnh rút lại còn khoảng 100 điểm, giống như có thêm một lidar thấp.
+Nhiễu bị bỏ bằng hai cách: vật phải hiện trong ít nhất 2 trên 3 ảnh liên tiếp, và phải có ít nhất 5 pixel cùng thấy.
+
+**Không thấy gì khác với thấy trống.** Lidar im quá 1 s, độ sâu im quá 1 s, hoặc quá nửa ảnh không đo được độ sâu thì đều coi như
+đang vướng: xe đứng chờ. Người đứng che mất tag ngay từ đầu thì xe cũng chờ, không xoay đi tìm tag.
+
+Muốn chỉ dùng lidar thì đặt `depth.use: false` trong `config/docking.yaml`: camera cũng tự không bật độ sâu.
 
 ### Từ hai tag thành một đích
 
@@ -389,7 +454,8 @@ là trên, dưới được xếp theo chiều của ảnh.
 ```
 ┌──────────────── một tiến trình: camera_container ─────────────────┐
 │ D435i -> camera -> image_raw -> rectify -> image_rect -> apriltag │-> /detections -> tag_target -> TF dock_tag
-│                                               └-> resize ─────────│-> small/image_raw -> cửa sổ, RViz
+│            │                                  └-> resize ─────────│-> small/image_raw -> cửa sổ, RViz
+│            └-> depth/image_rect_raw (212x120, 15 Hz, 51 kB) ──────│-> dock_node (vật thấp)
 └───────────────────────────────────────────────────────────────────┘
 measured.yaml -> TF base_link -> camera_link; vị trí từng tag -> tag_target
 
@@ -440,6 +506,8 @@ Không cần cửa sổ thì gọi `ros2 service call /dock/start std_srvs/srv/T
 | `yumi_apriltag_real/dock_states.py`, `tag_watch.py` | chữ và đèn của từng trạng thái; theo dõi thấy hay mất tag. Cửa sổ docking và `robot_ui` dùng chung |
 | `yumi_apriltag_real/tag_target.py` | từ các tag nhìn thấy tính ra khung `dock_tag` |
 | `yumi_apriltag_real/measure.py` | lệnh `measure` |
+| `yumi_apriltag_real/depth_scan.py`, `depth_check.py` | từ ảnh độ sâu ra vật thấp; lệnh `depth_check` |
+| `yumi_apriltag_real/obstacle_wait.py` | đếm giờ lúc chờ vật cản: 5 s trống thì đi, 5 phút thì bỏ |
 | `yumi_apriltag_real/settings.py` | đọc `measured.yaml`, ghép file Nav2 |
 | `yumi_apriltag_real/dock_geometry.py`, `tag_geometry.py` | tính tư thế xe so với tag |
 | `yumi_apriltag_real/quintic.py`, `tracker.py` | đường bậc 5 và bộ bám |

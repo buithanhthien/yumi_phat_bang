@@ -7,6 +7,7 @@
     dock_gap: 0.20              # duoi xe cach tuong khi da vao dock
     max_attempts: 10            # so lan thu truoc khi bao FAILED
     footprint.margin: 0.03      # chua them quanh than xe khi kiem tra vat can tren duong lui
+    footprint.foot_room: 0.15   # nguoi buoc toi canh duong lui: mui giay tho ra truoc ong chan chung nay
     footprint.self_depth: 0.05  # diem lidar nam sau hon chung nay ben trong khung xe la chinh than xe: bo qua
 
     # Tim tag: xoay moi ben toi search_angle
@@ -20,6 +21,18 @@
     turn_timeout: 40.0          # xoay tim tag hoac xoay cho thang lau hon so nay thi bo lan thu
     nav_timeout: 400.0
     dock_timeout: 90.0
+
+    # Gap vat can tren duong lui, vd. chan nguoi: dung yen cho tai cho, khong tinh la mot lan thu
+    clear_time: 5.0             # vat can di khoi bao lau thi lui tiep. Dang dem ma vuong lai thi dem lai tu dau
+    wait_timeout: 300.0         # cho qua chung nay ma van vuong thi bao FAILED
+
+    # Do sau cua camera: thay vat thap ma tia lidar bay qua dau, vd. mui giay, hop. Ghep them vao lidar
+    depth.use: true             # false: chi dung lidar, camera khong bat do sau
+    depth.topic: /camera/camera/depth
+    depth.floor: 0.155          # goc base_link cao hon san bao nhieu
+    depth.clear: 0.03           # cao hon san chua toi chung nay thi coi la san...
+    depth.slope: 0.026          # ...cong them chung nay cho moi met ra xa, bu camera gan lech toi 1,5 do
+    depth.max_missing: 0.5      # qua chung nay phan anh khong do duoc thi coi nhu camera bi che: dung cho
 
     # Lui theo duong bac 5 (nhu dock_shape_sim)
     max_linear_speed: 0.08
@@ -43,7 +56,7 @@
     # Dat khi ca ba nam trong sai so nay, tren success_samples anh lien tiep. Dat roi thi khong xoay can goc nua
     longitudinal_tolerance: 0.03
     lateral_tolerance: 0.05
-    yaw_tolerance: 0.1745       # 10 do
+    yaw_tolerance: 0.0873       # 5 do
     success_samples: 5
 
     odom_topic: /odometry/filtered

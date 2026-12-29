@@ -1,7 +1,9 @@
 """Camera D435i that: driver -> nan anh -> nhan dien tag -> khung dock_tag, kem vi tri camera tren xe.
+Bat them do sau (anh nho 212x120) de dock_node thay vat thap tren duong lui.
 
 ros2 launch yumi_apriltag_real camera.launch.py
 ros2 launch yumi_apriltag_real camera.launch.py color_profile:=1280x720x30    # nhin xa hon, ton CPU hon
+ros2 launch yumi_apriltag_real camera.launch.py depth:=false                   # khong bat do sau, de so toc do
 
 Khong gui lenh chay nao, dung de lap va hieu chinh camera. docking_real.launch.py goi lai file nay.
 
@@ -23,10 +25,15 @@ from yumi_apriltag_real import settings
 
 SHARE = Path(get_package_share_directory('yumi_apriltag_real'))
 COLOR = '/camera/camera/color'
+# 424x240: do duoc vat gan toi 10,5 cm (848x480 thi phai tu 19,5 cm). Driver gop 2x2 thanh 212x120, 51 kB mot anh,
+# nen gui sang tien trinh khac duoc, khac voi anh mau 1,2 MB.
+DEPTH = {'enable_depth': True, 'depth_module.depth_profile': '424x240x15', 'decimation_filter.enable': True}
 
 ARGS = {
     'measured_file': (str(SHARE / 'config' / 'measured.yaml'), 'file so do tren robot'),
     'color_profile': ('848x480x30', 'do phan giai mat mau, rong x cao x so anh moi giay'),
+    'depth': (settings.uses_depth(SHARE / 'config' / 'docking.yaml'),
+              'bat do sau de thay vat thap; mac dinh theo depth.use trong docking.yaml'),
     'gui': (settings.has_screen(), 'mo cua so xem anh va tag (chi xem, khong lai); khong co man hinh thi tu tat'),
 }
 
@@ -48,7 +55,8 @@ def component(package, plugin, name, namespace='', parameters=(), topics=None):
 def start(context):
     measured = settings.load(Cfg('measured_file').perform(context))
     pose = [text for name, value in measured['camera'].items() for text in (f'--{name}', str(value))]
-    driver = {**driver_defaults(), 'enable_depth': False,       # tag chi can mat mau
+    depth = Cfg('depth').perform(context).lower() in ('1', 'true', 'yes')
+    driver = {**driver_defaults(), **(DEPTH if depth else {'enable_depth': False}),
               'rgb_camera.color_profile': Cfg('color_profile').perform(context)}
     nodes = [
         ComposableNodeContainer(
