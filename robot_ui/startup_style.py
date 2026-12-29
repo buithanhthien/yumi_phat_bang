@@ -56,7 +56,6 @@ QWidget#startup-root QLineEdit#chat-input:focus { border: 2px solid %(blue)s; }
 QWidget#startup-root QScrollBar:vertical { background: #edf1f6; width: 10px; }
 QWidget#startup-root QScrollBar::handle:vertical { background: #a8b8cc; min-height: 28px; border-radius: 4px; }
 QWidget#startup-root QScrollBar::add-line:vertical, QWidget#startup-root QScrollBar::sub-line:vertical { height: 0; }
-QWidget#left-panel QLabel#overview-label { background: %(blue)s; color: white; border-left: 4px solid %(yellow)s; border-radius: 10px; padding: 0 14px; font-weight: 600; }
 QWidget#startup-root QLabel#device-icon { background: %(yellow_tint)s; border-radius: 12px; }
 QWidget#startup-root QWidget#voice-panel { background: %(blue)s; border: 1px solid %(blue)s; }
 QWidget#startup-root QWidget#voice-panel QLabel#panel-title { color: white; }
@@ -87,6 +86,39 @@ QWidget#startup-root QWidget#quick-panel QPushButton#quick-delete-btn:pressed { 
 QWidget#startup-root QWidget#quick-panel QPushButton#quick-run-btn { background: %(blue)s; color: white; border: 2px solid %(blue)s; border-radius: 12px; min-height: 56px; font-size: 22px; font-weight: 700; }
 QWidget#startup-root QWidget#quick-panel QPushButton#quick-run-btn:hover { background: %(blue_hover)s; border-color: %(blue_hover)s; }
 QWidget#startup-root QWidget#quick-panel QPushButton#quick-run-btn:pressed { background: #13255c; }
+QWidget#left-panel QPushButton#tab-btn { background: transparent; color: %(muted)s; border: 2px solid transparent; border-radius: 10px; text-align: left; padding: 0 12px; }
+QWidget#left-panel QPushButton#tab-btn:hover { background: %(yellow_tint)s; color: %(blue)s; }
+QWidget#left-panel QPushButton#tab-btn[active="true"] { background: %(blue)s; color: white; border-color: %(blue)s; border-left: 4px solid %(yellow)s; font-weight: 600; }
+QWidget#dock-panel { background: %(sidebar)s; border-left: 1px solid %(line)s; }
+QWidget#startup-root QWidget#dock-panel QLabel#dock-title { color: %(blue)s; font-size: 22px; font-weight: 700; }
+QWidget#startup-root QWidget#dock-panel QLabel#dock-caption { color: %(muted)s; font-size: 14px; }
+QWidget#startup-root QWidget#dock-panel QLabel#dock-value { color: %(ink)s; font-size: 18px; font-weight: 700; }
+QWidget#startup-root QWidget#dock-panel QLabel#dock-status { color: %(ink)s; font-size: 15px; background: %(blue_tint)s; border: 1px solid %(line)s; border-radius: 8px; padding: 8px 10px; }
+QWidget#startup-root QWidget#dock-panel QLabel#dock-banner { background: %(muted)s; color: white; font-size: 17px; font-weight: 700; border-radius: 8px; padding: 5px; }
+QWidget#startup-root QWidget#dock-panel QLabel#dock-banner[sight="SEEN"] { background: #1f8a4c; }
+QWidget#startup-root QWidget#dock-panel QLabel#dock-banner[sight="LOST"] { background: %(red)s; }
+QWidget#startup-root QWidget#dock-panel QLabel#dock-view { background: #222731; color: white; font-size: 15px; }
+QWidget#startup-root QWidget#dock-panel QPushButton#dock-btn { background: %(blue)s; color: white; border: 2px solid %(blue)s; border-radius: 12px; font-size: 26px; font-weight: 700; }
+QWidget#startup-root QWidget#dock-panel QPushButton#dock-btn:hover { background: %(blue_hover)s; }
+QWidget#startup-root QWidget#dock-panel QPushButton#dock-btn[busy="true"] { background: %(red)s; border-color: %(red)s; }
+QWidget#startup-root QWidget#dock-panel QPushButton#dock-btn[busy="true"]:hover { background: #941a28; }
+QWidget#startup-root QWidget#dock-panel QPushButton#dock-save { background: %(yellow)s; border-color: %(yellow)s; font-size: 17px; font-weight: 700; }
+QWidget#startup-root QWidget#dock-panel QPushButton#dock-save:hover { background: #ffe293; }
+QWidget#startup-root QWidget#dock-panel QPushButton#dock-delete { background: #fff4f5; color: %(red)s; border: 2px solid %(red)s; font-size: 17px; font-weight: 700; }
+QWidget#startup-root QWidget#dock-panel QPushButton#dock-delete:hover { background: %(red)s; color: white; }
+QWidget#startup-root QWidget#dock-panel QPushButton#dock-key { min-height: 70px; border-radius: 10px; font-size: 16px; font-weight: 700; }
+QWidget#startup-root QWidget#dock-panel QPushButton#dock-key[held="true"] { background: %(blue)s; color: white; border-color: %(blue)s; }
+QWidget#startup-root QWidget#dock-panel QPushButton#dock-small { min-height: 40px; font-size: 16px; }
+QWidget#startup-root QWidget#dock-panel QPushButton#dock-btn:disabled, QWidget#startup-root QWidget#dock-panel QPushButton#dock-save:disabled,
+QWidget#startup-root QWidget#dock-panel QPushButton#dock-delete:disabled, QWidget#startup-root QWidget#dock-panel QPushButton#dock-key:disabled,
+QWidget#startup-root QWidget#dock-panel QPushButton#dock-small:disabled { background: #e8edf4; color: #8b9bb2; border-color: %(line)s; }
+QWidget#startup-root QComboBox#dock-choice { min-height: 44px; border: 1px solid %(line)s; border-radius: 8px; padding: 0 12px; background: white; color: %(ink)s; font-size: 16px; }
+QWidget#startup-root QComboBox#dock-choice:disabled { background: #e8edf4; color: #8b9bb2; }
+QWidget#startup-root QComboBox#dock-choice::drop-down { border: none; width: 40px; }
+QWidget#startup-root QComboBox#dock-choice::down-arrow { image: none; }
+QWidget#startup-root QComboBox#dock-choice QAbstractItemView { background: white; color: %(ink)s; border: 1px solid %(line)s; font-size: 16px; selection-background-color: %(blue)s; selection-color: white; }
+QWidget#startup-root QComboBox#dock-choice QAbstractItemView::item { min-height: 46px; padding: 0 10px; }
+QWidget#startup-root QComboBox#dock-choice QAbstractItemView::item:disabled { color: #8b9bb2; }
 QWidget#startup-root QWidget#view-switch { background: %(surface)s; border: 1px solid %(line)s; border-radius: 10px; }
 QWidget#startup-root QPushButton#switch-btn { min-height: 40px; padding: 0 20px; border: none; border-radius: 7px; background: transparent; color: %(muted)s; font-size: 17px; font-weight: 600; }
 QWidget#startup-root QPushButton#switch-btn:hover { background: %(blue_tint)s; color: %(blue)s; }

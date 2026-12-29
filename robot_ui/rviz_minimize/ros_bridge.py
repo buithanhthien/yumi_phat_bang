@@ -172,6 +172,10 @@ class RvizRosBridge(QObject):
         self._subs.append(
             self._node.create_subscription(Path, config.plan_topic, self._on_plan, qos_reliable)
         )
+        # Đường lùi vào dock vẽ chung lớp với đường của Nav2: hai đường không bao giờ chạy cùng lúc.
+        self._subs.append(
+            self._node.create_subscription(Path, "/dock/path", self._on_plan, qos_reliable)
+        )
         self._subs.append(
             self._node.create_subscription(
                 PolygonStamped,

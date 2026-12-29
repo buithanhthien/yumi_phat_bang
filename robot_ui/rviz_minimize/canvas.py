@@ -9,6 +9,7 @@ from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import (
     QBrush,
     QColor,
+    QEventPoint,
     QFont,
     QPainter,
     QPainterPath,
@@ -54,6 +55,7 @@ class MapCanvas(QWidget):
         self._config = config
         self.setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
         self.setMinimumSize(320, 240)
 
@@ -82,6 +84,7 @@ class MapCanvas(QWidget):
         }
         self._robot_pose: Optional[Tuple[float, float, float]] = None  # (x, y, yaw)
         self._active_goal: Optional[Tuple[float, float, float]] = None  # (x, y, yaw)
+        self._predock: Optional[Tuple[float, float, float]] = None  # (x, y, yaw), tab Docking
 
         # Tool / gesture state
         self._mode: ToolMode = ToolMode.VIEW
@@ -171,6 +174,10 @@ class MapCanvas(QWidget):
 
     def set_active_goal(self, goal: Optional[Tuple[float, float, float]]) -> None:
         self._active_goal = goal
+        self.mark_dirty()
+
+    def set_predock(self, pose: Optional[Tuple[float, float, float]]) -> None:
+        self._predock = pose
         self.mark_dirty()
 
     def clear_measurement(self) -> None:
@@ -388,7 +395,7 @@ class MapCanvas(QWidget):
         points = [
             pt.position()
             for pt in ev.points()
-            if pt.state() != Qt.TouchPointState.Released
+            if pt.state() != QEventPoint.State.Released
         ]
         count = len(points)
         if count == 0:
@@ -448,11 +455,21 @@ class MapCanvas(QWidget):
             self.mark_dirty()
         self._touch_single_last = p0
 
-    def _ignore_synthesized_mouse(self) -> bool:
-        return self._touch_active or (time.monotonic() - self._last_touch_time) < 0.25
+    def _ignore_synthesized_mouse(self, ev=None) -> bool:
+        elapsed = time.monotonic() - self._last_touch_time
+        return elapsed < 0.25 or (self._touch_active and elapsed < 2.0)
+
+    def hideEvent(self, ev) -> None:
+        self._touch_active = False
+        self._touch_count = 0
+        self._touch_single_last = None
+        self._touch_two_last = None
+        self._mouse_pan_last = None
+        self._mouse_rot_last = None
+        super().hideEvent(ev)
 
     def mousePressEvent(self, ev) -> None:
-        if self._ignore_synthesized_mouse():
+        if self._ignore_synthesized_mouse(ev):
             return
         pos = ev.position()
         if ev.button() == Qt.MouseButton.RightButton or (
@@ -471,7 +488,7 @@ class MapCanvas(QWidget):
                 self.mark_dirty()
 
     def mouseMoveEvent(self, ev) -> None:
-        if self._ignore_synthesized_mouse():
+        if self._ignore_synthesized_mouse(ev):
             return
         pos = ev.position()
         if self._mouse_rot_last is not None:
@@ -495,7 +512,7 @@ class MapCanvas(QWidget):
             self.mark_dirty()
 
     def mouseReleaseEvent(self, ev) -> None:
-        if self._ignore_synthesized_mouse():
+        if self._ignore_synthesized_mouse(ev):
             return
         if self._mouse_rot_last is not None:
             self._mouse_rot_last = None
@@ -508,9 +525,12 @@ class MapCanvas(QWidget):
     def wheelEvent(self, ev) -> None:
         delta = ev.angleDelta().y()
         if delta == 0:
+            delta = ev.pixelDelta().y()
+        if delta == 0:
             return
         factor = 1.15 if delta > 0 else (1.0 / 1.15)
         self.zoom_by(factor, ev.position())
+        ev.accept()
 
     # ------------------------------------------------------------------
     # Painting
@@ -562,6 +582,9 @@ class MapCanvas(QWidget):
         if self._active_goal is not None:
             gx, gy, gyaw = self._active_goal
             self._draw_pose_arrow(painter, gx, gy, gyaw, QColor(253, 185, 36), label="Goal")
+
+        if self._predock is not None:
+            self._draw_pose_arrow(painter, *self._predock, QColor(54, 209, 124), label="Pre-dock")
 
         # 7. Robot body & heading
         if self._layers.get("robot", True) and self._robot_pose is not None:

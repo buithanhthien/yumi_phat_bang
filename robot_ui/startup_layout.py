@@ -29,6 +29,7 @@ from geometry_msgs.msg import PoseWithCovarianceStamped
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import String
+from std_srvs.srv import Trigger
 from rclpy.parameter_client import AsyncParameterClient
 import map_utils
 from action_msgs.msg import GoalStatus
@@ -75,9 +76,11 @@ class RobotUI(QMainWindow):
         self._cancel_all_ok = False
         self._arbiter = None
         self._arbiter_stamp = 0.0
+        self._docking = None            # cột Docking, tạo khi mở tab lần đầu
         self._ros_node = Node('robot_ui_node')
         self._nav_client = ActionClient(self._ros_node, NavigateToPose, SETTINGS['navigate_action'])
         self._cancel_all = self._ros_node.create_client(CancelGoal, SETTINGS['navigate_action'] + '/_action/cancel_goal')
+        self._dock_cancel = self._ros_node.create_client(Trigger, '/dock/cancel')
         self._map_parameters = AsyncParameterClient(self._ros_node, SETTINGS['map_server_node'])
         self._map_loader = self._ros_node.create_client(LoadMap, SETTINGS['load_map_service'])
         self._map_query = None
@@ -125,10 +128,11 @@ class RobotUI(QMainWindow):
         brand = QLabel('ROBOT')
         brand.setObjectName('wordmark')
         menu.addWidget(brand)
-        title = QLabel('Tổng quan')
-        title.setObjectName('overview-label')
-        title.setMinimumHeight(44)
-        menu.addWidget(title)
+        self._overview_tab = QPushButton('Tổng quan')
+        self._overview_tab.setObjectName('tab-btn')
+        self._overview_tab.setMinimumHeight(44)
+        self._overview_tab.clicked.connect(lambda: self._show_tab(docking=False))
+        menu.addWidget(self._overview_tab)
         for text, icon, callback in [('Địa điểm và lộ trình','waypoints',self.open_destination_dialog),
                 ('Tải bản đồ','load_map',self.load_map), ('Tạo bản đồ','new_map',self.start_new_map),
                 ('Giao tiếp với Yumi','wifi',self.open_yumi_connection),
@@ -141,6 +145,12 @@ class RobotUI(QMainWindow):
             button.setIconSize(QSize(22,22))
             button.clicked.connect(callback)
             menu.addWidget(button)
+        self._docking_tab = QPushButton('Docking')
+        self._docking_tab.setObjectName('tab-btn')
+        self._docking_tab.setMinimumHeight(52)
+        self._docking_tab.setIconSize(QSize(22,22))
+        self._docking_tab.clicked.connect(self.open_docking)
+        menu.addWidget(self._docking_tab)
         menu.addStretch()
         self.stop_button = QPushButton('■  DỪNG')
         self.stop_button.setObjectName('interrupt-btn')
@@ -239,8 +249,10 @@ class RobotUI(QMainWindow):
         self.log_box.document().setMaximumBlockCount(250)
         body.addWidget(self.log_box)
         layout.addWidget(right,1)
-        layout.addWidget(self._build_quick_access_panel())
+        self._quick_panel = self._build_quick_access_panel()
+        layout.addWidget(self._quick_panel)
         self._refresh_quick_slots()
+        self._show_tab(docking=False)
 
     def _build_quick_access_panel(self):
         panel = QWidget()
@@ -460,10 +472,71 @@ class RobotUI(QMainWindow):
             if not self._chat_tab_btn.isChecked():
                 self._chat_tab_btn.setChecked(True)
 
+    # ---------- tab Docking ----------
+    def open_docking(self):
+        if self._docking is None:
+            try:
+                # Nạp ở đây chứ không ở đầu file: gói docking có hỏng thì giao diện robot vẫn mở được.
+                from docking_panel import DockingPanel
+                self._docking = DockingPanel(self._dashboard, self.log, get_current_map_name,
+                                             self._docking_refusal, lambda: self._stop_requested)
+            except Exception as exc:
+                hint = ' Hãy source setup_yumi.bash rồi mở lại giao diện.' if isinstance(exc, ImportError) else ''
+                self.log(f'Không mở được tab Docking: {exc}.{hint}')
+                return
+            self._docking.predock_changed.connect(self._rviz_view.canvas.set_predock)
+            self._dashboard.layout().addWidget(self._docking)
+        self._show_main_view('rviz')
+        self._show_tab(docking=True)
+
+    def _show_tab(self, docking):
+        """Cột bên phải là Docking hoặc Điểm nhanh, phần còn lại của giao diện dùng chung."""
+        # Ẩn cột cũ trước rồi mới hiện cột mới: hai cột cùng hiện thì cửa sổ rộng hơn màn hình.
+        if docking:
+            self._quick_panel.hide()
+            self._docking.set_open(True)
+        else:
+            if self._docking is not None:
+                self._docking.set_open(False)
+            self._quick_panel.show()
+        for tab, active in ((self._overview_tab, not docking), (self._docking_tab, docking)):
+            tab.setProperty('active', active)
+            repolish(tab)
+        self._docking_tab.setIcon(startup_icon('docking', 'white' if docking else '#21409a'))
+
+    def _docking_refusal(self):
+        """Lý do chưa được bấm DOCK, rỗng nếu được."""
+        if self._stop_requested:
+            return 'đang DỪNG, hãy bấm Cho phép chạy lại trước.'
+        if (self._navigation_busy() or self._mission_busy()
+                or (self._arbiter and self._arbiter.get('navigation_busy'))):
+            return 'robot đang chạy hành trình khác, hãy bấm DỪNG trước.'
+        return self._nav_precheck_error() or ''
+
+    def _docking_busy(self):
+        return self._docking is not None and self._docking.busy
+
+    def _cancel_docking(self):
+        """Đoạn lùi vào dock không do Nav2 lái nên hủy mục tiêu Nav2 không dừng được xe."""
+        if self._docking is not None:
+            self._docking.halt()
+        if self._dock_cancel.service_is_ready():
+            self._dock_cancel.call_async(Trigger.Request())
+
+    def keyPressEvent(self, event):
+        if self._docking is None or not self._docking.isVisible() or not self._docking.key(event, True):
+            super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if self._docking is None or not self._docking.key(event, False):
+            super().keyReleaseEvent(event)
+
     def _spin(self):
-        if self._closing or self._closed or not rclpy.ok():
-            return
-        rclpy.spin_once(self._ros_node, timeout_sec=0)
+        # Mỗi lần gọi chỉ xử lý một bản tin mà mỗi giây có hơn 300 bản tin tới: gọi ít thì xe vẽ trên bản đồ trễ vài giây.
+        for _ in range(15):
+            if self._closing or self._closed or not rclpy.ok():
+                return
+            rclpy.spin_once(self._ros_node, timeout_sec=0)
 
 
     def log(self, message):
@@ -503,6 +576,7 @@ class RobotUI(QMainWindow):
         self.navigation_label.setText('Đã yêu cầu hủy hành trình Nav2; PS2 được giữ nguyên.')
 
     def _cancel_nav2_goals(self):
+        self._cancel_docking()
         self.cancel_navigation()
         if self._cancel_all.service_is_ready():
             if self._cancel_all_future is None or self._cancel_all_future.done():
@@ -672,6 +746,9 @@ class RobotUI(QMainWindow):
             self._closing = False
             event.ignore()
             return
+        if self._docking is not None:
+            self._docking.stop_process()        # D435i cần vài giây, cho tắt song song với Nav2
+            self.log_box.repaint()
         try:
             for proc in (self._nav_process,self._rviz_process):
                 if proc is not None:
@@ -681,6 +758,8 @@ class RobotUI(QMainWindow):
             self._closing = False
             event.ignore()
             return
+        if self._docking is not None:
+            self._docking.shutdown()
         if self._yumi_connection_dialog is not None:
             self._yumi_connection_dialog.disconnect()
             self._yumi_connection_dialog.close()
@@ -758,6 +837,9 @@ class RobotUI(QMainWindow):
         now = time.monotonic()
         self._sync_active_map(now)
         self._update_rviz_visibility()
+        if self._docking is not None:
+            self._docking.check()
+            self._rviz_view.set_goal_enabled(not self._docking_busy())
         ready = self._nav_client.server_is_ready()
         fresh = self._arbiter is not None and now - self._arbiter_stamp < 1.0
         nav_starting = self._nav_process is not None and self._nav_process.poll() is None
@@ -768,6 +850,8 @@ class RobotUI(QMainWindow):
             message = 'Đã hủy hành trình Nav2' if confirmed else 'Đang yêu cầu dừng; chưa đủ xác nhận'
         elif fresh and self._arbiter.get('emergency_stop'):
             message = 'Đang khóa dừng tại bộ phân xử vận tốc'
+        elif self._docking_busy():
+            message = 'đang docking'
         elif ready:
             message = 'Nav2 sẵn sàng'
         elif nav_starting:
@@ -1696,7 +1780,7 @@ class RobotUI(QMainWindow):
 
     def _navigation_busy(self):
         return (self._nav_goal_handle is not None or getattr(self, '_nav_pending', False)
-                or bool(self._waypoint_queue))
+                or bool(self._waypoint_queue) or self._docking_busy())
 
     def delete_waypoint(self, key):
         try:

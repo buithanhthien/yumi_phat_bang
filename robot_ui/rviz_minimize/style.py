@@ -59,7 +59,7 @@ QWidget#rviz-toolbar QPushButton#cancel-goal-btn {
     border-color: %(red)s;
     color: #ffffff;
 }
-QWidget#rviz-toolbar QPushButton#cancel-goal-btn:disabled {
+QWidget#rviz-toolbar QPushButton#goal-btn:disabled, QWidget#rviz-toolbar QPushButton#cancel-goal-btn:disabled {
     background: #e8edf4;
     border-color: %(line)s;
     color: #8b9bb2;

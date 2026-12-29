@@ -321,6 +321,12 @@ class RvizMinimizeWidget(QWidget):
         if self._on_log is not None:
             self._on_log(message)
 
+    def set_goal_enabled(self, enabled: bool) -> None:
+        """Khóa Nav2 Goal lúc đang docking: mục tiêu mới sẽ đẩy mất mục tiêu của docking."""
+        self._btn_goal.setEnabled(enabled)
+        if not enabled and self.canvas.mode is ToolMode.NAV_GOAL:
+            self.canvas.set_mode(ToolMode.VIEW)
+
     def cancel_goal(self) -> None:
         if self._bridge is not None:
             self._bridge.cancel_nav_goal()

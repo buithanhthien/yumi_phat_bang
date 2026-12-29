@@ -6,6 +6,7 @@
   "nav2_command": "ros2 launch yumi_robot_pkg NAV2_BRINGUP.launch.py map:={map} rviz:=false params_file:={workspace}/install/yumi_robot_pkg/share/yumi_robot_pkg/config/nav2_gostraight.yaml",
   "nav2_opens_rviz": true,
   "rviz_command": "rviz2",
+  "docking_command": "ros2 launch yumi_apriltag_real docking_real.launch.py start_nav2:=false rviz:=false gui:=false",
   "mapping_command": "ros2 launch yumi_robot_pkg MAP_GENERATING.launch.py start_robot:=false",
   "map_save_command": "ros2 run nav2_map_server map_saver_cli -f {output}",
   "odom_topic": "/odomfromSTM32",

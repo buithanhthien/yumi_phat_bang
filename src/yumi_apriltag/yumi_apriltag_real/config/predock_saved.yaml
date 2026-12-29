@@ -1,0 +1,6 @@
+# Pre-dock da luu tu cua so docking: base_link tren map (m, m, rad)
+P1: {x: 0.3905, y: 0.6802, yaw: -1.0318}
+P2: {x: -0.7273, y: 0.5855, yaw: -1.6806}
+P3: {x: -0.6626, y: 0.5393, yaw: -1.7008}
+P4: {x: 1.2853, y: 0.0264, yaw: -0.589}
+P5: {x: -0.7963, y: 0.7916, yaw: -1.6986}

@@ -1,0 +1,7 @@
+# Phan DUY NHAT khac voi Nav2 ma robot_ui dang chay (yumi_robot_pkg/config/nav2_gostraight.yaml).
+# Launch nap file goc roi nap file nay de len; file goc khong bi sua. Xoa het noi dung thi giong robot_ui hoan toan.
+controller_server:
+  ros__parameters:
+    goal_checker:
+      xy_goal_tolerance: 0.10       # goc 0.25: camera chi thay tag khi xe dung gan thang tag
+      yaw_goal_tolerance: 0.10      # goc 0.25

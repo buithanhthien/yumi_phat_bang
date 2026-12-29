@@ -32,9 +32,43 @@ Không tự thay keepout mask cũ; cần kiểm tra mask phù hợp với bản 
 Waypoint và lộ trình cũ được giữ nguyên. Chỉ hiển thị/chạy điểm thuộc đúng
 tên bản đồ; không chuyển tọa độ cũ sang bản đồ mới bằng cách đổi tên.
 
+## Docking
+
+Bấm **Docking** (dưới Tắt Nav2 và RViz) thì cột Điểm nhanh bên phải đổi thành cột Docking. Bản đồ, đèn trạng thái, nhật ký và nút
+DỪNG giữ nguyên. Bấm **Tổng quan** để lấy lại Điểm nhanh; docking đang chạy vẫn chạy tiếp.
+
+Lần đầu ở một bản đồ:
+
+1. Bấm **Bật Nav2 và RViz**, đặt **2D Pose**. Camera D435i và node docking tự bật theo Nav2, không cần gõ lệnh.
+2. Giữ W A S D (nút hoặc phím) đưa đuôi xe tới trước tag: cách tường khoảng 1 m, lệch dưới 5 cm, xoay dưới 5°. Số nằm dưới ảnh camera.
+3. Bấm **Lưu chỗ xe đang đứng**. Mũi tên xanh lá **Pre-dock** hiện trên bản đồ.
+
+Mỗi lần dock: chọn pre-dock, bấm **DOCK**. Nav2 đưa xe tới pre-dock, camera tìm tag, xe lùi tới khi đuôi cách tường 20 cm.
+Đèn xanh là đã dock, vàng là chưa dock, nâu là không dock được sau 10 lần thử. Lý do hỏng của từng lần nằm trong nhật ký.
+
+| Muốn | Làm |
+|---|---|
+| dừng docking | HỦY, `Space`, `Esc`, nút **DỪNG**, hoặc đẩy cần PS2. Cả bốn cách đầu đều dừng được lúc đang lùi |
+| dock lại sau khi bấm DỪNG | bấm **Cho phép chạy lại** trước |
+| dùng camera cho chương trình khác | bấm **Tắt camera**: D435i chỉ phục vụ một chương trình |
+| gửi nhật ký cho người khác xem | bấm **Sao chép nhật ký** rồi dán |
+
+Đang docking thì Nav2 Goal, Điểm nhanh, lộ trình và Tải bản đồ bị khóa. Nav2 chỉ nhận một đích: đích mới sẽ đá đích của docking ra.
+
+Pre-dock được lưu kèm tên bản đồ và chỉ hiện khi đang dùng đúng bản đồ đó, giống waypoint. Pre-dock lưu bằng cửa sổ docking cũ
+không ghi tên bản đồ: lần đầu bấm DOCK giao diện sẽ hỏi rồi ghi thêm vào.
+
+```
+startup_layout.py   nút Docking, đổi cột, DỪNG hủy cả docking, khóa việc khác lúc docking
+docking_panel.py    cột Docking: nút, đèn, danh sách pre-dock, WASD, bật tắt launch docking
+docking_ros.py      node ROS riêng của cột: /dock/status, tag, ảnh, /dock/start_from, /dock/cancel, lệnh lái tay
+robot_config.json   docking_command: lệnh mở camera và node docking (không mở Nav2, không mở cửa sổ)
+yumi_apriltag_real  cách xe tìm tag, lùi, sai số cho phép: config/docking.yaml và README.md của gói đó
+```
+
 ## DỪNG
 
-DỪNG hủy hàng đợi và mục tiêu Nav2, kể cả mục tiêu RViz thông qua dịch vụ
+DỪNG hủy docking, hàng đợi và mục tiêu Nav2, kể cả mục tiêu RViz thông qua dịch vụ
 hủy action. Không gửi khóa emergency_stop, không sửa firmware và không khóa
 PS2. PS2 tiếp quản theo watchdog hiện có của STM32 sau khi ROS ngừng điều khiển.
 Cho phép chạy lại mở chọn hành trình mới; không tiếp tục hành trình đã hủy.

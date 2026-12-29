@@ -1,0 +1,53 @@
+# Cach docking chay. Robot that va mo phong dung CHUNG file nay. Don vi: m, rad, s.
+# So do bang thuoc (cho gan camera, cho dan tag, kich thuoc xe) khong nam o day:
+# robot that sua measured.yaml, mo phong sua yumi_apriltag_sim/config/measured_sim.yaml.
+/**:
+  ros__parameters:
+    predock_gap: 1.00           # duoi xe cach tuong khi bat dau lui
+    dock_gap: 0.20              # duoi xe cach tuong khi da vao dock
+    max_attempts: 10            # so lan thu truoc khi bao FAILED
+    footprint.margin: 0.03      # chua them quanh than xe khi kiem tra vat can tren duong lui
+    footprint.self_depth: 0.05  # diem lidar nam sau hon chung nay ben trong khung xe la chinh than xe: bo qua
+
+    # Tim tag: xoay moi ben toi search_angle
+    tag_frame: dock_tag     # do node tag_target phat ra
+    camera_frame: camera_color_optical_frame
+    search_angle: 0.5236        # 30 do
+    search_speed: 0.25
+    view_limit: 0.56            # nua goc nhin ngang dung duoc (32 do; D435i la 34,5)
+    tag_timeout: 0.5            # khong thay tag lau hon so nay la mat tag: dang lui thi chay cham, dang xoay thi dung
+    lost_timeout: 2.5           # mat tag lau hon so nay thi dung xe va bo lan thu
+    turn_timeout: 40.0          # xoay tim tag hoac xoay cho thang lau hon so nay thi bo lan thu
+    nav_timeout: 400.0
+    dock_timeout: 90.0
+
+    # Lui theo duong bac 5 (nhu dock_shape_sim)
+    max_linear_speed: 0.08
+    # Mach STM32 nang moi lenh nho hon hai so nay len dung hai so nay (freertos.c: V_MIN_EFF, W_MIN_EFF).
+    # Sua firmware thi sua theo. Can xoay cham hon thi node tu chia thanh tung nhip ngan.
+    min_linear_speed: 0.05
+    min_angular_speed: 0.25
+    stop_early: 0.010           # ra lenh dung som chung nay (m), vi xe con troi them
+    turn_early: 0.05            # ngung xoay tai cho som chung nay (rad)
+    max_angular_speed: 0.30
+    planning.max_lateral: 0.65
+    planning.max_heading: 0.8
+    planning.max_curvature: 8.0
+    planning.max_distance: 2.5
+    tracking.heading_kp: 2.0
+    tracking.heading_ki: 0.02
+    tracking.heading_kd: 0.02
+    tracking.cross_track_gain: 0.7
+    tracking.max_cross_track: 0.12
+
+    # Dat khi ca ba nam trong sai so nay, tren success_samples anh lien tiep. Dat roi thi khong xoay can goc nua
+    longitudinal_tolerance: 0.03
+    lateral_tolerance: 0.05
+    yaw_tolerance: 0.1745       # 10 do
+    success_samples: 5
+
+    odom_topic: /odometry/filtered
+    wheel_topic: /odom/stm32    # odom banh xe truoc EKF, chi dung de so gio
+    max_clock_ahead: 0.2        # gio banh xe chay truoc nhieu hon so nay thi khong cho docking
+    dock_cmd_topic: /cmd_vel_sources/docking   # lenh tu lui vao dock. Lai tay di duong teleop rieng
+    scan_topic: /merged         # hai lidar da ghep, da loc than xe

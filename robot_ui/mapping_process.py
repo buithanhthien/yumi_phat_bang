@@ -54,8 +54,12 @@ class MappingProcess:
 
 
 def stop_previous_yumi_nav2(workspace):
+    return stop_previous_launch(workspace, 'yumi_robot_pkg', 'NAV2_BRINGUP.launch.py')
+
+
+def stop_previous_launch(workspace, package, launch_file):
     """Ask an earlier Yumi launch session to shut down its own children."""
-    command = [b'launch', b'yumi_robot_pkg', b'NAV2_BRINGUP.launch.py']
+    command = [b'launch', package.encode(), launch_file.encode()]
     workspace = Path(workspace).resolve()
     matches = []
     for entry in Path('/proc').iterdir():
@@ -73,7 +77,7 @@ def stop_previous_yumi_nav2(workspace):
             continue
 
     if len(matches) > 1:
-        raise RuntimeError('Có nhiều phiên Nav2 của Yumi. Hãy xác định phiên cần dừng.')
+        raise RuntimeError(f'Có nhiều phiên {launch_file} của Yumi. Hãy xác định phiên cần dừng.')
     if not matches:
         return None
 

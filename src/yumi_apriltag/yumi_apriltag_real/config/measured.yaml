@@ -1,0 +1,29 @@
+# SỐ ĐO TRÊN ROBOT THẬT. Lắp camera, dán tag xong thì chỉ cần sửa file này.
+# Sửa rồi chạy lại launch là được, không phải build lại. Đơn vị: m và rad.
+# Cách đo từng số nằm trong README.md của package này (bước 2 tới bước 4).
+
+camera:             # camera_link so với base_link (gốc: giữa xe, ngang mặt sàn xe)
+  x: -0.505         # -(0.500 + phần mặt kính nhô ra khỏi mặt sau) + 0.004
+  y: -0.0175        # camera nằm đúng giữa xe. Lệch sang trái xe thì cộng, sang phải thì trừ
+  z: -0.060         # -0.125 (mặt dưới xe, theo bản vẽ) + 0.065 (đo từ mặt dưới xe lên camera_link)
+  roll: 0.0
+  pitch: 0.0
+  yaw: 3.14159      # nhìn thẳng ra sau
+
+tag:
+  black_edge: 0.0494 # cạnh VIỀN ĐEN đo trên tờ đã in, không tính viền trắng
+  # Các tag đang dán: "ID: tâm tag cách ĐIỂM LÙI VÀO bao nhiêu mét". Đứng nhìn vào tờ giấy,
+  # bên trái là số âm, bên phải là số dương. Đang đặt điểm lùi vào ở chính giữa hai tag.
+  # Muốn lùi vào tag 6 thì ghi 6: 0.0 và 7: 0.0852. Bỏ một tag thì xóa dòng của nó.
+  places:
+    6: -0.0426
+    7: 0.0426
+  # Chỗ dán tag trên map. Để trống vẫn dock được bằng pre-dock đã lưu; điền thì có thêm dòng Chuẩn (bước 7).
+  map_x:
+  map_y:
+  map_yaw:
+
+robot:
+  tail: 0.500       # base_link tới mặt sau xe
+  half_length: 0.515 # base_link tới điểm xa nhất phía trước hoặc phía sau
+  half_width: 0.35  # base_link tới điểm xa nhất bên hông, TÍNH CẢ BÁNH XE
