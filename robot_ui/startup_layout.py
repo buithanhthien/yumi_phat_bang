@@ -11,13 +11,16 @@ import math
 import time
 import uuid
 import signal
+import shlex
 import subprocess
 import sys
+import threading
 import html
 from pathlib import Path
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
-    QHBoxLayout, QGridLayout, QPushButton, QLabel, QTextEdit, QStackedWidget, QButtonGroup)
-from PyQt6.QtCore import QTimer, Qt, QSize
+    QHBoxLayout, QGridLayout, QPushButton, QLabel, QTextEdit, QStackedWidget,
+    QButtonGroup, QMessageBox, QDialog)
+from PyQt6.QtCore import QTimer, Qt, QSize, pyqtSignal, QObject
 from PyQt6.QtGui import QFont, QTextCursor
 from ament_index_python.packages import PackageNotFoundError, get_package_prefix
 import rclpy
@@ -25,11 +28,11 @@ from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
 from rclpy.action import ActionClient
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy, qos_profile_sensor_data
-from geometry_msgs.msg import PoseWithCovarianceStamped
+from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import String
-from std_srvs.srv import Trigger
+from std_srvs.srv import Empty, Trigger
 from rclpy.parameter_client import AsyncParameterClient
 import map_utils
 from action_msgs.msg import GoalStatus
@@ -37,9 +40,10 @@ from action_msgs.srv import CancelGoal
 from nav2_msgs.action import NavigateToPose
 from nav2_msgs.srv import LoadMap
 from config import SETTINGS, SOURCE_PATH, UI_DIRECTORY, shell_source_workspace, robot_command, workspace_setup_error
-from map_utils import get_current_map_path, get_current_map_name, update_map_files
+from map_utils import get_current_map_path, get_current_map_name, update_map_files, load_map_yaml
 from waypoint_store import load_waypoint_file, resolve_waypoint, save_waypoint_file, deletion_reason, route_references
 from waypoint_dialogs import DestinationDialog, WaypointPickerDialog, NewWaypointDialog, PathManagerDialog, NewPathDialog, DIALOG_STYLE
+from waypoint_map_widget import MapWidget
 from conversation_panel import ConversationPanel, normalize_name
 from startup_style import STARTUP_STYLESHEET, startup_text, repolish
 from startup_icons import startup_icon
@@ -49,6 +53,171 @@ from load_map_dialog import LoadMapDialog
 from mapping_process import MappingProcess, stop_previous_yumi_nav2
 from yumi_connection_dialog_full_duplex import YumiConnectionDialog, YUMI_ACTIONS
 from rviz_minimize import RvizMinimizeWidget, RvizConfig
+from language_dialog import LanguageDialog
+from language_config import get_language
+from process_manager import ProcessManager
+from hindsight_lifecycle import HindsightLifecycle
+
+# ── Global relocalization tuning constants ──────────────────────────────────
+ANGULAR_SPEED        = 0.314
+HALF_ROTATION_RAD    = math.pi
+HALF_ROTATION_TIME   = HALF_ROTATION_RAD / ANGULAR_SPEED
+RAMP_STEPS           = 5
+RAMP_INTERVAL        = 0.05
+GOOD_COV_THRESHOLD   = 0.10
+ACCEPTABLE_COV       = 0.20
+MAX_RETRIES          = 2
+SPIN_TICK            = 0.05
+COV_LOCK_TIMEOUT     = 15.0
+
+
+class LocalizationWorker(QObject):
+    log_signal      = pyqtSignal(str)
+    finished_signal = pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        self._stop_event    = threading.Event()
+        self._cov_lock      = threading.Lock()
+        self._current_cov   = float('inf')
+        self._best_cov      = float('inf')
+        self._received_pose = threading.Event()
+
+    def stop(self):
+        self._stop_event.set()
+
+    def _pose_callback(self, msg):
+        cov = msg.pose.covariance
+        total = cov[0] + cov[7] + cov[35]
+        with self._cov_lock:
+            self._current_cov = total
+            if total < self._best_cov:
+                self._best_cov = total
+        self._received_pose.set()
+
+    def _ramp_velocity(self, publisher, target_z: float):
+        twist = Twist()
+        for i in range(1, RAMP_STEPS + 1):
+            if self._stop_event.is_set():
+                break
+            twist.angular.z = target_z * (i / RAMP_STEPS)
+            publisher.publish(twist)
+            time.sleep(RAMP_INTERVAL)
+
+    def _stop_robot(self, publisher):
+        self._ramp_velocity(publisher, 0.0)
+        twist = Twist()
+        twist.angular.z = 0.0
+        publisher.publish(twist)
+
+    def _spin_arc(self, publisher, node, arc_time: float, label: str):
+        self._ramp_velocity(publisher, ANGULAR_SPEED)
+        twist = Twist()
+        twist.angular.z = ANGULAR_SPEED
+        elapsed    = 0.0
+        arc_best   = float('inf')
+        tick_count = max(1, int(arc_time / SPIN_TICK))
+
+        for i in range(tick_count):
+            if self._stop_event.is_set():
+                self.log_signal.emit(f"[{label}] Đã yêu cầu dừng — hủy quay")
+                break
+            publisher.publish(twist)
+            rclpy.spin_once(node, timeout_sec=SPIN_TICK)
+            elapsed += SPIN_TICK
+            with self._cov_lock:
+                cov = self._current_cov
+            if cov < arc_best:
+                arc_best = cov
+            progress = int(elapsed / arc_time * 100)
+            if i > 0 and i % int(tick_count / 5 or 1) == 0:
+                self.log_signal.emit(
+                    f"[{label}] {progress}% — σ2={cov:.4f}, best={arc_best:.4f}"
+                )
+            if cov < GOOD_COV_THRESHOLD:
+                self.log_signal.emit(
+                    f"[{label}] Đạt ngưỡng sớm ở {elapsed:.1f}s — σ2={cov:.4f}"
+                )
+                break
+        return elapsed, arc_best
+
+    def run(self):
+        if not rclpy.ok():
+            try:
+                rclpy.init()
+            except Exception:
+                pass
+        node = Node('localization_worker')
+        cmd_vel_pub        = node.create_publisher(Twist, '/cmd_vel_sources/localization', 10)
+        _pose_sub          = node.create_subscription(
+            PoseWithCovarianceStamped, SETTINGS['pose_topic'],
+            self._pose_callback, 10
+        )
+        global_loc_client  = node.create_client(Empty, '/reinitialize_global_localization')
+        clear_local_client = node.create_client(Empty, '/local_costmap/clear_entirely_local_costmap')
+        try:
+            self._run_sequence(node, cmd_vel_pub, global_loc_client, clear_local_client)
+        except Exception as exc:
+            self.log_signal.emit(f"[ERROR] Định vị lại thất bại: {exc}")
+            self._stop_robot(cmd_vel_pub)
+        finally:
+            node.destroy_node()
+            self.finished_signal.emit()
+
+    def _run_sequence(self, node, cmd_vel_pub, global_loc_client, clear_local_client):
+        self.log_signal.emit("Đang chờ dịch vụ /reinitialize_global_localization...")
+        if not global_loc_client.wait_for_service(timeout_sec=10.0):
+            self.log_signal.emit("[ERROR] Không thấy dịch vụ reinitialize — hủy định vị lại")
+            return
+        self.log_signal.emit("Gọi /reinitialize_global_localization")
+        global_loc_client.call_async(Empty.Request())
+        rclpy.spin_once(node, timeout_sec=1.0)
+        self.log_signal.emit(f"Chờ tối đa {COV_LOCK_TIMEOUT}s cho pose AMCL đầu tiên...")
+        deadline = time.monotonic() + COV_LOCK_TIMEOUT
+        while not self._received_pose.is_set() and not self._stop_event.is_set():
+            rclpy.spin_once(node, timeout_sec=0.2)
+            if time.monotonic() > deadline:
+                self.log_signal.emit("[ERROR] Không nhận được pose AMCL — hủy định vị lại")
+                return
+        if self._stop_event.is_set():
+            return
+
+        for attempt in range(1, MAX_RETRIES + 2):
+            if self._stop_event.is_set():
+                break
+            with self._cov_lock:
+                pre_cov = self._current_cov
+            if pre_cov < GOOD_COV_THRESHOLD:
+                self.log_signal.emit(f"Sai số đã tốt (σ2={pre_cov:.4f}) — bỏ qua quay vòng {attempt}")
+                break
+            self.log_signal.emit(f"── Quay định vị lần {attempt}/{MAX_RETRIES + 1} (σ2={pre_cov:.4f}) ──")
+            t1, best_1 = self._spin_arc(cmd_vel_pub, node, HALF_ROTATION_TIME, f"R{attempt} 180° đầu")
+            self.log_signal.emit(f"Xong 180° đầu ({t1:.1f}s) — best σ2={best_1:.4f}")
+            with self._cov_lock:
+                mid_cov = self._current_cov
+            if mid_cov < GOOD_COV_THRESHOLD:
+                self.log_signal.emit("Đã định vị tốt sau nửa vòng đầu — dừng quay")
+                break
+            t2, best_2 = self._spin_arc(cmd_vel_pub, node, HALF_ROTATION_TIME, f"R{attempt} 180° sau")
+            self.log_signal.emit(f"Xong 180° sau ({t2:.1f}s) — best σ2={best_2:.4f}")
+            with self._cov_lock:
+                post_cov = self._best_cov
+            if post_cov < ACCEPTABLE_COV:
+                self.log_signal.emit("Đã đạt độ chính xác chấp nhận được")
+                break
+            elif attempt <= MAX_RETRIES:
+                self.log_signal.emit(f"σ2={post_cov:.4f} vẫn cao — thử lại ({attempt}/{MAX_RETRIES})...")
+            else:
+                self.log_signal.emit(f"[WARN] Hết số lần thử — best σ2={post_cov:.4f}")
+
+        self._stop_robot(cmd_vel_pub)
+        if clear_local_client.wait_for_service(timeout_sec=2.0):
+            clear_local_client.call_async(Empty.Request())
+            self.log_signal.emit("Đã xóa local costmap")
+        rclpy.spin_once(node, timeout_sec=1.0)
+        with self._cov_lock:
+            final_cov = self._best_cov
+        self.log_signal.emit(f"Hoàn tất định vị lại — best σ2={final_cov:.4f}")
 
 QUICK_SLOT_WORDS = {
     1: 'một', 2: 'hai', 3: 'ba', 4: 'bốn', 5: 'năm',
@@ -57,11 +226,25 @@ QUICK_SLOT_WORDS = {
 QUICK_SLOT_WORD_TO_NUM = {normalize_name(word): str(slot) for slot, word in QUICK_SLOT_WORDS.items()}
 
 class RobotUI(QMainWindow):
+    learning_status = pyqtSignal(str, str)
+
     def __init__(self):
         super().__init__()
         self._closing = False
         self._closed = False
+        self.hindsight = HindsightLifecycle(changed=self.learning_status.emit)
+        self.learning_status.connect(self._update_learning_status)
+        QApplication.instance().aboutToQuit.connect(self.hindsight.stop)
+        self.process_mgr = ProcessManager()
+        self.localization_worker = None
+        self.localization_thread = None
+        self._learning_state = 'checking'
+        self._learning_error = ''
         self._latest_pose = None
+        self._latest_amcl_msg = None
+        self._last_pose_file = str(UI_DIRECTORY / 'last_robot_pose.json')
+        self._last_pose_save_time = 0.0
+        self._allow_pose_save = False
         self._nav_goal_handle = None
         self._nav_pending = self._nav_cancel_requested = False
         self._navigation_generation = 0
@@ -78,6 +261,7 @@ class RobotUI(QMainWindow):
         self._arbiter_stamp = 0.0
         self._docking = None            # cột Docking, tạo khi mở tab lần đầu
         self._ros_node = Node('robot_ui_node')
+        self._initialpose_pub = self._ros_node.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
         self._nav_client = ActionClient(self._ros_node, NavigateToPose, SETTINGS['navigate_action'])
         self._cancel_all = self._ros_node.create_client(CancelGoal, SETTINGS['navigate_action'] + '/_action/cancel_goal')
         self._dock_cancel = self._ros_node.create_client(Trigger, '/dock/cancel')
@@ -101,6 +285,12 @@ class RobotUI(QMainWindow):
             self._ros_node.create_subscription(LaserScan, SETTINGS[key], lambda msg, side=side: self._lidar_callback(side), qos_profile_sensor_data)
         self._ros_node.create_subscription(String, SETTINGS['arbiter_state_topic'], self._arbiter_callback, 1)
         self.init_ui()
+        self._conversation._correction_memory.startup_wait = self.hindsight.wait_until_ready
+        self.hindsight.start()
+        self.update_language_ui()
+        self._reestimate_pulse_timer = QTimer(self)
+        self._reestimate_pulse_timer.timeout.connect(self._pulse_reestimate)
+        self._pulse_state = False
         self._ros_spin_timer = QTimer(self)
         self._ros_spin_timer.timeout.connect(self._spin)
         self._ros_spin_timer.start(30)
@@ -124,8 +314,9 @@ class RobotUI(QMainWindow):
         sidebar.setObjectName('left-panel')
         sidebar.setFixedWidth(268)
         menu = QVBoxLayout(sidebar)
-        menu.setContentsMargins(16,20,16,16)
-        brand = QLabel('ROBOT')
+        menu.setContentsMargins(14, 14, 14, 12)
+        menu.setSpacing(4)
+        brand = QLabel('YUMI ROBOT')
         brand.setObjectName('wordmark')
         menu.addWidget(brand)
         self._overview_tab = QPushButton('Tổng quan')
@@ -133,51 +324,69 @@ class RobotUI(QMainWindow):
         self._overview_tab.setMinimumHeight(44)
         self._overview_tab.clicked.connect(lambda: self._show_tab(docking=False))
         menu.addWidget(self._overview_tab)
-        for text, icon, callback in [('Địa điểm và lộ trình','waypoints',self.open_destination_dialog),
-                ('Tải bản đồ','load_map',self.load_map), ('Tạo bản đồ','new_map',self.start_new_map),
-                ('Giao tiếp với Yumi','wifi',self.open_yumi_connection),
-                ('Bật Nav2 và RViz','nav2',self.start_nav2),
-                ('Tắt Nav2 và RViz','nav2',self.stop_nav2)]:
+        for attr, text, icon, callback in [
+                ('btn_waypoints', 'Địa điểm và lộ trình', 'waypoints', self.open_destination_dialog),
+                ('btn_load_map', 'Tải bản đồ', 'load_map', self.load_map),
+                ('btn_new_map', 'Tạo bản đồ', 'new_map', self.start_new_map),
+                ('btn_yumi_connection', 'Giao tiếp với Yumi', 'wifi', self.open_yumi_connection),
+                ('btn_nav2_start', 'Bật Nav2 và RViz', 'nav2', self.start_nav2),
+                ('btn_nav2_stop', 'Tắt Nav2 và RViz', 'nav2', self.stop_nav2),
+                ('btn_reestimate', 'Định vị lại', 'reestimate', self.start_reestimate),
+                ('btn_language', 'Ngôn ngữ', 'language', self.open_language_dialog)]:
             button = QPushButton(text)
             button.setObjectName('mode-btn')
-            button.setMinimumHeight(52)
+            button.setMinimumHeight(42)
             button.setIcon(startup_icon(icon))
-            button.setIconSize(QSize(22,22))
+            button.setIconSize(QSize(20, 20))
             button.clicked.connect(callback)
+            setattr(self, attr, button)
             menu.addWidget(button)
         self._docking_tab = QPushButton('Docking')
         self._docking_tab.setObjectName('tab-btn')
-        self._docking_tab.setMinimumHeight(52)
-        self._docking_tab.setIconSize(QSize(22,22))
+        self._docking_tab.setMinimumHeight(44)
+        self._docking_tab.setIconSize(QSize(20, 20))
         self._docking_tab.clicked.connect(self.open_docking)
         menu.addWidget(self._docking_tab)
+        self.btn_dev = QPushButton('Developer')
+        self.btn_dev.setObjectName('mode-btn')
+        self.btn_dev.setMinimumHeight(42)
+        self.btn_dev.setIcon(startup_icon('developer'))
+        self.btn_dev.setIconSize(QSize(20, 20))
+        self.btn_dev.clicked.connect(self.open_developer_mode)
+        menu.addWidget(self.btn_dev)
         menu.addStretch()
         self.stop_button = QPushButton('■  DỪNG')
         self.stop_button.setObjectName('interrupt-btn')
-        self.stop_button.setMinimumHeight(64)
+        self.stop_button.setMinimumHeight(54)
         self.stop_button.clicked.connect(self.stop_robot)
         menu.addWidget(self.stop_button)
         self.resume_button = QPushButton('Cho phép chạy lại')
-        self.resume_button.setMinimumHeight(48)
+        self.resume_button.setMinimumHeight(44)
         self.resume_button.clicked.connect(self.resume_robot)
         menu.addWidget(self.resume_button)
-        hint = QLabel('Đặt vị trí ban đầu của robot trong RViz.')
-        hint.setWordWrap(True)
-        menu.addWidget(hint)
+        self._hint_label = QLabel('Đặt vị trí ban đầu của robot trong RViz.')
+        self._hint_label.setWordWrap(True)
+        menu.addWidget(self._hint_label)
         self.exit_button = QPushButton('Thoát')
         self.exit_button.setObjectName('mode-btn')
-        self.exit_button.setMinimumHeight(48)
+        self.exit_button.setMinimumHeight(44)
         self.exit_button.clicked.connect(self.close)
         menu.addWidget(self.exit_button)
         layout.addWidget(sidebar)
         right = QWidget()
         right.setObjectName('content-panel')
         body = QVBoxLayout(right)
-        body.setContentsMargins(24,20,24,20)
+        body.setContentsMargins(24,18,24,18)
         header = QHBoxLayout()
-        title = QLabel('Bảng điều khiển robot')
-        title.setObjectName('header-title')
-        header.addWidget(title,1)
+        self.header_title_label = QLabel('Bảng điều khiển robot')
+        self.header_title_label.setObjectName('header-title')
+        header.addWidget(self.header_title_label, 1)
+        self.btn_map = QPushButton('Bản đồ')
+        self.btn_map.setObjectName('map-toggle')
+        self.btn_map.setMinimumSize(118, 46)
+        self.btn_map.setIcon(startup_icon('load_map'))
+        self.btn_map.clicked.connect(self.toggle_map_window)
+        header.addWidget(self.btn_map)
         self.clock_label = QLabel()
         self.clock_label.setObjectName('clock')
         header.addWidget(self.clock_label)
@@ -186,8 +395,14 @@ class RobotUI(QMainWindow):
         self.stm32_card = self._make_status_card('STM32')
         self.front_lidar_card = self._make_status_card('front')
         self.rear_lidar_card = self._make_status_card('rear')
-        for card in (self.stm32_card,self.front_lidar_card,self.rear_lidar_card):
-            cards.addWidget(card['widget'],1)
+        self.learning_card = self._make_status_card('learning')
+        self.learning_toggle = QPushButton('Bật')
+        self.learning_toggle.setObjectName('learning-toggle')
+        self.learning_toggle.setMinimumSize(60, 40)
+        self.learning_toggle.clicked.connect(self._toggle_learning)
+        self.learning_card['widget'].layout().addWidget(self.learning_toggle)
+        for card in (self.stm32_card, self.front_lidar_card, self.rear_lidar_card, self.learning_card):
+            cards.addWidget(card['widget'], 1)
         body.addLayout(cards)
         nav_bar = QHBoxLayout()
         self.navigation_label = QLabel('Điều hướng: chưa khởi động')
@@ -226,10 +441,10 @@ class RobotUI(QMainWindow):
         self._rviz_placeholder = QWidget()
         self._rviz_placeholder.setObjectName('rviz-placeholder')
         placeholder_layout = QVBoxLayout(self._rviz_placeholder)
-        placeholder_label = QLabel("Nav2 isn't on")
-        placeholder_label.setObjectName('rviz-placeholder-label')
-        placeholder_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        placeholder_layout.addWidget(placeholder_label)
+        self._rviz_placeholder_label = QLabel("Nav2 chưa bật")
+        self._rviz_placeholder_label.setObjectName('rviz-placeholder-label')
+        self._rviz_placeholder_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        placeholder_layout.addWidget(self._rviz_placeholder_label)
         self._rviz_stack.addWidget(self._rviz_placeholder)
 
         self._rviz_view = RvizMinimizeWidget(
@@ -262,9 +477,9 @@ class RobotUI(QMainWindow):
         col.setContentsMargins(16, 20, 16, 16)
         col.setSpacing(12)
 
-        title = QLabel('Điểm nhanh')
-        title.setObjectName('quick-title')
-        col.addWidget(title)
+        self._quick_title_label = QLabel('Điểm nhanh')
+        self._quick_title_label.setObjectName('quick-title')
+        col.addWidget(self._quick_title_label)
 
         self._quick_status_label = QLabel('Chọn một số (1–10) để thao tác.')
         self._quick_status_label.setObjectName('quick-status')
@@ -273,13 +488,15 @@ class RobotUI(QMainWindow):
 
         legend = QHBoxLayout()
         legend.setSpacing(6)
-        for text, obj_name in (('Trống', 'quick-legend-empty'),
-                               ('Đã lưu', 'quick-legend-saved'),
-                               ('Đang chọn', 'quick-legend-selected')):
+        self._quick_legend_labels = {}
+        for key, text, obj_name in (('quick_empty', 'Trống', 'quick-legend-empty'),
+                                    ('quick_saved', 'Đã lưu', 'quick-legend-saved'),
+                                    ('quick_selected', 'Đang chọn', 'quick-legend-selected')):
             chip = QLabel(text)
             chip.setObjectName(obj_name)
             chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
             legend.addWidget(chip, 1)
+            self._quick_legend_labels[key] = chip
         col.addLayout(legend)
 
         grid = QGridLayout()
@@ -421,6 +638,7 @@ class RobotUI(QMainWindow):
             warning_dialog(self, 'Không thể lưu điểm nhanh', str(exc))
             return
         self._refresh_quick_slots()
+        self._refresh_map_window()
         self.log(f'Đã lưu vị trí hiện tại vào Điểm {slot}.')
 
     def _delete_quick_slot(self):
@@ -551,13 +769,390 @@ class RobotUI(QMainWindow):
             self.log_box.setTextCursor(cursor)
             self.log_box.ensureCursorVisible()
 
+    def _detect_stm32_iface(self):
+        env_iface = os.environ.get('STM32_IFACE')
+        if env_iface:
+            return env_iface
+        try:
+            result = subprocess.run(
+                ['ip', '-o', '-4', 'addr', 'show'],
+                capture_output=True, text=True, timeout=1.0, check=False,
+            )
+            for line in result.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 4 and parts[3].startswith('192.168.4.'):
+                    return parts[1]
+        except Exception:
+            pass
+        return 'enx34298f6002e3'
+
     def show_stm32_diagnostics(self):
-        self.log('Trạng thái STM32 được xác định từ dữ liệu odometry: ' + SETTINGS['odom_topic'])
+        stm32_ip = os.environ.get('STM32_IP', '192.168.4.50')
+        stm32_iface = self._detect_stm32_iface()
+        now = time.monotonic()
+
+        if self._stm32_last_msg_time is None:
+            odom_age = None
+            odom_ok = False
+        else:
+            odom_age = now - self._stm32_last_msg_time
+            odom_ok = odom_age < 3.0
+
+        agent_port_ok = False
+        try:
+            result = subprocess.run(['ss', '-lun'], capture_output=True, text=True, timeout=1.0)
+            agent_port_ok = ':8888' in result.stdout
+        except Exception:
+            pass
+
+        service_state = 'Không đọc được trạng thái'
+        try:
+            result = subprocess.run(
+                ['systemctl', 'show', 'microros_agent.service',
+                 '--property=ActiveState,SubState,Result'],
+                capture_output=True, text=True, timeout=1.0,
+            )
+            if result.returncode == 0:
+                values = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+                service_state = '/'.join(values.get(key, '?') for key in ('ActiveState', 'SubState', 'Result'))
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+        agent_process_ok = False
+        try:
+            result = subprocess.run(['pgrep', '-af', 'micro_ros_agent'], capture_output=True, text=True, timeout=1.0)
+            agent_process_ok = result.returncode == 0 and 'micro_ros_agent' in result.stdout
+        except Exception:
+            pass
+
+        ethernet_carrier_ok = False
+        try:
+            with open(f'/sys/class/net/{stm32_iface}/carrier', 'r', encoding='utf-8') as f:
+                ethernet_carrier_ok = f.read().strip() == '1'
+        except Exception:
+            pass
+
+        stm32_ping_ok = False
+        try:
+            result = subprocess.run(
+                ['ping', '-I', stm32_iface, '-c', '1', '-W', '1', stm32_ip],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0,
+            )
+            stm32_ping_ok = result.returncode == 0
+        except Exception:
+            pass
+
+        try:
+            publisher_count = self._ros_node.count_publishers(SETTINGS['odom_topic'])
+        except Exception:
+            publisher_count = 0
+
+        stm32_node_ok = False
+        try:
+            stm32_node_ok = 'stm32_odom_node' in self._ros_node.get_node_names()
+        except Exception:
+            pass
+
+        if odom_ok:
+            diagnosis = 'STM32 đang hoạt động bình thường.'
+        elif not agent_process_ok:
+            diagnosis = (
+                f'micro-ROS Agent không chạy.\n\nService: {service_state}.\n'
+                'Kiểm tra trạng thái service và địa chỉ IP Ethernet của mini PC.'
+            )
+        elif not agent_port_ok:
+            diagnosis = 'micro-ROS Agent có process nhưng UDP port 8888 không hoạt động.'
+        elif not ethernet_carrier_ok:
+            diagnosis = (
+                'Không có Ethernet physical link tới STM32.\n\n'
+                '• Kiểm tra cáp Ethernet\n• Kiểm tra USB Ethernet adapter\n• Kiểm tra nguồn STM32'
+            )
+        elif not stm32_ping_ok:
+            diagnosis = 'Ethernet physical link đang UP nhưng STM32 không trả lời ping.'
+        elif publisher_count == 0:
+            diagnosis = f'STM32 ping được nhưng ROS 2 chưa thấy publisher {SETTINGS["odom_topic"]}.'
+        else:
+            diagnosis = f'STM32 ping được và thấy publisher nhưng không nhận được dữ liệu {SETTINGS["odom_topic"]}.'
+
+        odom_text = 'Chưa từng nhận dữ liệu' if odom_age is None else f'{odom_age:.2f} giây trước'
+        detail = (
+            f"{SETTINGS['odom_topic']}: {'OK' if odom_ok else 'MẤT'}\n"
+            f"Lần cuối nhận: {odom_text}\n\n"
+            f"Service Agent: {service_state}\n"
+            f"micro-ROS process: {'OK' if agent_process_ok else 'DOWN'}\n"
+            f"UDP :8888: {'OK' if agent_port_ok else 'DOWN'}\n"
+            f"Ethernet {stm32_iface}: {'LINK UP' if ethernet_carrier_ok else 'LINK DOWN'}\n"
+            f"STM32 {stm32_ip}: {'REACHABLE' if stm32_ping_ok else 'UNREACHABLE'}\n"
+            f"stm32_odom_node: {'CÓ' if stm32_node_ok else 'KHÔNG'}\n"
+            f"Publisher {SETTINGS['odom_topic']}: {publisher_count}\n\n"
+            f"CHẨN ĐOÁN:\n{diagnosis}"
+        )
+        QMessageBox.information(self, 'Chẩn đoán kết nối STM32', detail)
 
     def _amcl_callback(self, msg):
         if msg.header.frame_id.lstrip('/') != SETTINGS['map_frame'].lstrip('/'):
             return
         self._latest_pose = msg.pose.pose
+        self._latest_amcl_msg = msg
+        if getattr(self, '_map_view', None) is not None:
+            self._map_view.set_robot_pose(msg)
+        if not self._allow_pose_save:
+            return
+        now = time.monotonic()
+        if now - self._last_pose_save_time < 1.0:
+            return
+        self._last_pose_save_time = now
+        self._save_last_robot_pose(msg)
+
+    def _save_last_robot_pose(self, msg):
+        try:
+            pose = msg.pose.pose
+            data = {
+                'frame_id': 'map',
+                'map_name': get_current_map_name(),
+                'position': {
+                    'x': float(pose.position.x),
+                    'y': float(pose.position.y),
+                    'z': float(pose.position.z),
+                },
+                'orientation': {
+                    'x': float(pose.orientation.x),
+                    'y': float(pose.orientation.y),
+                    'z': float(pose.orientation.z),
+                    'w': float(pose.orientation.w),
+                },
+                'covariance': [float(v) for v in msg.pose.covariance],
+                'saved_at': time.time(),
+            }
+            temp_file = self._last_pose_file + '.tmp'
+            with open(temp_file, 'w', encoding='utf-8') as f:
+                json.dump(data, f, indent=4)
+            os.replace(temp_file, self._last_pose_file)
+        except Exception as exc:
+            self.log(f'Lỗi lưu vị trí robot: {exc}')
+
+    def _load_last_robot_pose(self):
+        if not os.path.exists(self._last_pose_file):
+            return None
+        try:
+            with open(self._last_pose_file, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if data.get('frame_id') != 'map':
+                return None
+            saved_map = data.get('map_name')
+            current_map = get_current_map_name()
+            if saved_map and current_map and saved_map != current_map:
+                self.log(f'Bỏ qua pose đã lưu vì khác bản đồ ({saved_map} != {current_map}).')
+                return None
+            covariance = data.get('covariance', [])
+            if len(covariance) != 36:
+                return None
+            pos = data.get('position', {})
+            ori = data.get('orientation', {})
+            msg = PoseWithCovarianceStamped()
+            msg.header.frame_id = 'map'
+            msg.header.stamp = self._ros_node.get_clock().now().to_msg()
+            msg.pose.pose.position.x = float(pos['x'])
+            msg.pose.pose.position.y = float(pos['y'])
+            msg.pose.pose.position.z = float(pos.get('z', 0.0))
+            msg.pose.pose.orientation.x = float(ori['x'])
+            msg.pose.pose.orientation.y = float(ori['y'])
+            msg.pose.pose.orientation.z = float(ori['z'])
+            msg.pose.pose.orientation.w = float(ori['w'])
+            msg.pose.covariance = [float(v) for v in covariance]
+            return msg
+        except Exception as exc:
+            self.log(f'Lỗi đọc vị trí robot đã lưu: {exc}')
+            return None
+
+    def restore_last_robot_pose(self, attempt=0):
+        if self._closing or self._closed:
+            return
+        max_attempts = 80
+        if self._initialpose_pub.get_subscription_count() == 0:
+            if attempt < max_attempts:
+                QTimer.singleShot(500, lambda: self.restore_last_robot_pose(attempt + 1))
+            else:
+                self.log('Không restore được vị trí: AMCL chưa sẵn sàng.')
+                self._allow_pose_save = False
+            return
+        msg = self._load_last_robot_pose()
+        if msg is None:
+            QTimer.singleShot(3000, self._enable_pose_saving)
+            return
+        QTimer.singleShot(1500, lambda: self._execute_publish_pose(msg))
+
+    def _execute_publish_pose(self, msg):
+        if self._closing or self._closed:
+            return
+        self._initialpose_pub.publish(msg)
+        self.log(f'Đã gửi vị trí cũ cho AMCL | x={msg.pose.pose.position.x:.3f}, y={msg.pose.pose.position.y:.3f}')
+        QTimer.singleShot(300, lambda: (not self._closed) and self._initialpose_pub.publish(msg))
+        QTimer.singleShot(600, lambda: (not self._closed) and self._initialpose_pub.publish(msg))
+        QTimer.singleShot(2500, self._enable_pose_saving)
+
+    def _enable_pose_saving(self):
+        if not self._closing and not self._closed:
+            self._allow_pose_save = True
+            self.log('Đã bật tự động lưu vị trí robot.')
+
+    def _toggle_learning(self):
+        self.hindsight.set_enabled(self._learning_state != 'on')
+
+    def _update_learning_status(self, state, error):
+        self._learning_state, self._learning_error = state, error
+        self._render_learning_status()
+
+    def _render_learning_status(self):
+        if not hasattr(self, 'learning_card'):
+            return
+        t = startup_text(get_language())
+        state = self._learning_state
+        card = self.learning_card
+        text = t['learning_' + state]
+        if self._learning_error:
+            text += ' · ' + t['learning_error']
+        card['name'].setText(t['learning'])
+        card['state'].setText(text)
+        card['state'].setToolTip(self._learning_error)
+        card['widget'].setAccessibleName(t['learning'] + ': ' + text)
+        style = 'online' if state == 'on' else 'offline' if state in ('off', 'error') else 'checking'
+        if card['widget'].property('state') != style:
+            card['widget'].setProperty('state', style)
+            repolish(card['widget'])
+        label = t['learning_disable'] if state == 'on' else t['learning_enable']
+        self.learning_toggle.setText(label)
+        self.learning_toggle.setEnabled(state in ('on', 'off', 'error'))
+
+    def _pulse_reestimate(self):
+        self._pulse_state = not self._pulse_state
+        color = '#fcb525' if self._pulse_state else '#8fa3cc'
+        self.btn_reestimate.setStyleSheet(
+            f'QPushButton#mode-btn {{ border-left: 4px solid {color}; color: #fcb525; background-color: #1a3278; }}'
+        )
+
+    def start_reestimate(self):
+        if self.prev_stm32_status is False:
+            self.log('Không thể định vị lại: STM32 chưa kết nối.')
+            return
+        if not self._is_nav2_active():
+            self.log('Hãy bật Nav2 trước khi định vị lại.')
+            return
+        if self._stop_requested or (self._arbiter and self._arbiter.get('emergency_stop')):
+            self.log('Robot đang bị khóa dừng. Hãy nhấn Cho phép chạy lại trước.')
+            return
+        if self._navigation_busy() or self._docking_busy() or self._mission_busy():
+            self.log('Hãy dừng hành trình hoặc docking trước khi định vị lại.')
+            return
+        if self.localization_thread and self.localization_thread.is_alive():
+            self.log('Quá trình định vị lại đang chạy.')
+            return
+        self.log('Bắt đầu định vị toàn cục...')
+        self._reestimate_pulse_timer.start(600)
+        self.localization_worker = LocalizationWorker()
+        self.localization_worker.log_signal.connect(self.log)
+        self.localization_worker.finished_signal.connect(self.localization_finished)
+        self.localization_thread = threading.Thread(target=self.localization_worker.run, daemon=True)
+        self.localization_thread.start()
+
+    def localization_finished(self):
+        self._reestimate_pulse_timer.stop()
+        self.btn_reestimate.setStyleSheet('')
+        self.localization_thread = None
+        self.localization_worker = None
+
+    def toggle_map_window(self):
+        window = getattr(self, '_map_window', None)
+        if window is not None and window.isVisible():
+            window.close()
+            return
+        if window is None:
+            self._map_window = QDialog(self)
+            self._map_window.setWindowTitle(startup_text(get_language())['map'])
+            self._map_window.resize(900, 680)
+            self._map_window.setStyleSheet(DIALOG_STYLE)
+            QVBoxLayout(self._map_window)
+        if self._refresh_map_window():
+            self._map_window.show()
+            self._map_window.raise_()
+            self._map_window.activateWindow()
+
+    def _refresh_map_window(self):
+        window = getattr(self, '_map_window', None)
+        if window is None:
+            return True
+        try:
+            path = get_current_map_path()
+            metadata = load_map_yaml(path)
+            widget = MapWidget(os.path.join(os.path.dirname(path), metadata['image']), metadata)
+            if widget.map_image.isNull():
+                widget.deleteLater()
+                raise ValueError('Không đọc được ảnh bản đồ.')
+        except (OSError, KeyError, TypeError, ValueError, SyntaxError) as exc:
+            window.hide()
+            warning_dialog(self, 'Không thể mở bản đồ', str(exc))
+            return False
+        old = getattr(self, '_map_view', None)
+        if old is not None:
+            window.layout().removeWidget(old)
+            old.deleteLater()
+        self._map_view = widget
+        self._waypoints = self._load_waypoints()
+        widget.set_waypoints({k: v for k, v in self._waypoints.items() if v.get('map_name') == get_current_map_name()})
+        widget.set_robot_pose(self._latest_amcl_msg)
+        window.layout().addWidget(widget)
+        return True
+
+    def open_language_dialog(self):
+        dialog = LanguageDialog(self)
+        if dialog.exec():
+            language = dialog.get_selected_language()
+            self.update_language_ui()
+            self._conversation.set_language(language)
+            self.log(f'Đã đổi ngôn ngữ sang: {language}')
+
+    def update_language_ui(self):
+        language = get_language()
+        t = startup_text(language)
+        self._overview_tab.setText(t['overview'])
+        self.btn_waypoints.setText(t['waypoints'])
+        self.btn_load_map.setText(t['load_map'])
+        self.btn_new_map.setText(t['new_map'])
+        self.btn_yumi_connection.setText(t['yumi_connection'])
+        self.btn_nav2_start.setText(t['nav2_start'])
+        self.btn_nav2_stop.setText(t['nav2_stop'])
+        self.btn_reestimate.setText(t['reestimate'])
+        self.btn_language.setText(t['language'])
+        self._docking_tab.setText(t['docking'])
+        self.btn_dev.setText(t['developer'])
+        self.stop_button.setText(t['stop'])
+        self.resume_button.setText(t['resume'])
+        self._hint_label.setText(t['hint_rviz'])
+        self.exit_button.setText(t['exit'])
+        self.header_title_label.setText(t['title'])
+        self.btn_map.setText(t['map'])
+        self._chat_tab_btn.setText(t['chat_tab'])
+        self._rviz_tab_btn.setText(t['rviz_tab'])
+        self._rviz_placeholder_label.setText(t['rviz_off_placeholder'])
+        self._quick_title_label.setText(t['quick_title'])
+        for key, chip in self._quick_legend_labels.items():
+            chip.setText(t[key])
+        self._quick_save_btn.setText(t['quick_save'])
+        self._quick_delete_btn.setText(t['quick_delete'])
+        self._quick_run_btn.setText(t['quick_run'])
+        for card in (self.stm32_card, self.front_lidar_card, self.rear_lidar_card):
+            self._set_card_status(card, card['available'])
+        self._render_learning_status()
+        if hasattr(self, '_map_window') and self._map_window is not None:
+            self._map_window.setWindowTitle(t['map'])
+        self._conversation.set_language(language)
+
+    def open_developer_mode(self):
+        self.log('Đang mở chế độ Developer')
+        self.process_mgr.launch_terminal(
+            f'cd {shlex.quote(str(SOURCE_PATH))} && source setup_yumi.bash && claude; exec bash',
+            'Developer Mode',
+        )
 
     def _arbiter_callback(self, msg):
         try:
@@ -570,6 +1165,8 @@ class RobotUI(QMainWindow):
             pass
 
     def stop_robot(self):
+        if self.localization_worker is not None:
+            self.localization_worker.stop()
         self._stop_requested = True
         self._abort_mission('Đã yêu cầu dừng robot.', cancel_nav=False)
         self._cancel_nav2_goals()
@@ -635,7 +1232,9 @@ class RobotUI(QMainWindow):
                 self._cancel_all_future.cancel()
             self._cancel_all_future = None
             self._cancel_all_ok = False
+            self._allow_pose_save = False
             self._latest_pose = None
+            self._latest_amcl_msg = None
             self._update_rviz_visibility()
             self.navigation_label.setText('Điều hướng: Nav2 đã tắt')
             self.log('Đã tắt Nav2/RViz và phần cứng do giao diện khởi chạy.')
@@ -719,8 +1318,10 @@ class RobotUI(QMainWindow):
                 robot_command('nav2_command', map=get_current_map_path()) + arguments))
             if not SETTINGS['nav2_opens_rviz']:
                 self._rviz_process = MappingProcess(shell_source_workspace(SETTINGS['rviz_command']))
+            self._allow_pose_save = False
+            QTimer.singleShot(1000, self.restore_last_robot_pose)
             self._show_main_view('rviz')
-            self.log('Đã yêu cầu bật phần cứng còn thiếu, Nav2 và RViz. Đặt vị trí ban đầu trong RViz.')
+            self.log('Đã yêu cầu bật phần cứng còn thiếu, Nav2 và RViz. Đang chờ khôi phục vị trí cũ hoặc đặt lại trong RViz.')
         except Exception as exc:
             self.log(f'Không thể khởi chạy Nav2/RViz: {exc}')
 
@@ -758,15 +1359,24 @@ class RobotUI(QMainWindow):
             self._closing = False
             event.ignore()
             return
+        if self.localization_worker is not None:
+            self.localization_worker.stop()
+        loc_thread = getattr(self, 'localization_thread', None)
+        if loc_thread is not None:
+            loc_thread.join(timeout=1.0)
         if self._docking is not None:
             self._docking.shutdown()
+        if getattr(self, '_map_window', None) is not None:
+            self._map_window.close()
         if self._yumi_connection_dialog is not None:
             self._yumi_connection_dialog.disconnect()
             self._yumi_connection_dialog.close()
         if hasattr(self, '_rviz_view') and self._rviz_view is not None:
             self._rviz_view.shutdown()
         self._conversation.shutdown()
-        for timer in (self._ros_spin_timer, self.status_timer, self.clock_timer):
+        self.hindsight.stop()
+        self.process_mgr.cleanup_all()
+        for timer in (self._ros_spin_timer, self.status_timer, self.clock_timer, self._reestimate_pulse_timer):
             timer.stop()
         self._closed = True
         self._ros_node.destroy_node()
@@ -820,7 +1430,7 @@ class RobotUI(QMainWindow):
     def _set_card_status(self, card, available):
         card["available"] = available
         state = "checking" if available is None else "online" if available else "offline"
-        t = startup_text()
+        t = startup_text(get_language())
         card["state"].setText(t[state])
         card["name"].setText(t.get(card["device"], card["device"]))
         card["widget"].setAccessibleName(card["name"].text() + ": " + t[state])
@@ -959,8 +1569,11 @@ class RobotUI(QMainWindow):
             if path and path != self._map_parameter_path:
                 self._map_parameter_path = path
                 map_utils.ACTIVE_MAP_PATH = path
+                self._allow_pose_save = False
                 self._latest_pose = None
+                self._latest_amcl_msg = None
                 self._refresh_quick_slots(reload_disk=True)
+                self._refresh_map_window()
                 self.log('Bản đồ Nav2 đang dùng: ' + path)
         except Exception as exc:
             self.log('Chưa đọc được bản đồ Nav2: ' + str(exc))
@@ -992,8 +1605,11 @@ class RobotUI(QMainWindow):
             self.log('Nav2 đang chạy nhưng dịch vụ tải bản đồ chưa sẵn sàng. Chưa thay bản đồ.')
         elif update_map_files(name, self.log):
             map_utils.ACTIVE_MAP_PATH = None
+            self._allow_pose_save = False
             self._latest_pose = None
+            self._latest_amcl_msg = None
             self._refresh_quick_slots(reload_disk=True)
+            self._refresh_map_window()
 
     def _map_loaded(self, future, name):
         self._map_loading = False
@@ -1004,8 +1620,11 @@ class RobotUI(QMainWindow):
                 return
             map_utils.ACTIVE_MAP_PATH = str(map_utils.MAPS_DIRECTORY / (name + '.yaml'))
             update_map_files(name, self.log)
+            self._allow_pose_save = False
             self._latest_pose = None
+            self._latest_amcl_msg = None
             self._refresh_quick_slots(reload_disk=True)
+            self._refresh_map_window()
             self.log('Đã thay bản đồ Nav2. Hãy đặt lại vị trí ban đầu trong RViz.')
         except Exception as exc:
             self.log('Không xác nhận được tải bản đồ: ' + str(exc))
@@ -1454,6 +2073,7 @@ class RobotUI(QMainWindow):
         except (OSError, ValueError, UnicodeError) as exc:
             warning_dialog(self, 'Không thể lưu địa điểm', str(exc))
             return
+        self._refresh_map_window()
         self.log(f'Đã lưu địa điểm mới: {name}')
 
     def _send_next_waypoint(self, generation=None):
@@ -1799,6 +2419,7 @@ class RobotUI(QMainWindow):
             del data[key]
             self._waypoints, _ = save_waypoint_file(self._waypoints_file, data, snapshot)
             self._refresh_quick_slots()
+            self._refresh_map_window()
             return True
         except (OSError, ValueError, KeyError) as exc:
             warning_dialog(self, 'Không thể xóa', str(exc))
