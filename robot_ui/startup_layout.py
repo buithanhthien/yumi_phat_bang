@@ -246,6 +246,7 @@ class RobotUI(QMainWindow):
         self._learning_error = ''
         self._latest_pose = None
         self._latest_amcl_msg = None
+        self._last_nav_origin = None
         self._last_pose_file = str(UI_DIRECTORY / 'last_robot_pose.json')
         self._last_pose_save_time = 0.0
         self._allow_pose_save = False
@@ -1631,6 +1632,7 @@ class RobotUI(QMainWindow):
                 self._allow_pose_save = False
                 self._latest_pose = None
                 self._latest_amcl_msg = None
+                self._last_nav_origin = None
                 self._refresh_quick_slots(reload_disk=True)
                 self._refresh_map_window()
                 self.log('Bản đồ Nav2 đang dùng: ' + path)
@@ -1667,6 +1669,7 @@ class RobotUI(QMainWindow):
             self._allow_pose_save = False
             self._latest_pose = None
             self._latest_amcl_msg = None
+            self._last_nav_origin = None
             self._refresh_quick_slots(reload_disk=True)
             self._refresh_map_window()
 
@@ -1682,6 +1685,7 @@ class RobotUI(QMainWindow):
             self._allow_pose_save = False
             self._latest_pose = None
             self._latest_amcl_msg = None
+            self._last_nav_origin = None
             self._refresh_quick_slots(reload_disk=True)
             self._refresh_map_window()
             self.log('Đã thay bản đồ Nav2. Hãy đặt lại vị trí ban đầu trong RViz.')
@@ -1741,7 +1745,35 @@ class RobotUI(QMainWindow):
             'waypoints': waypoints_info,
             'routes': routes_info,
             'yumi_actions': dict(YUMI_ACTIONS),
+            'has_current_pose': self._latest_pose is not None,
+            'has_previous_origin': bool(
+                self._last_nav_origin and self._last_nav_origin.get('map_name') == map_name
+            ),
         }
+
+    @staticmethod
+    def _encode_return_here(pose):
+        return (
+            f'__return_here__:{pose.position.x:.6f};{pose.position.y:.6f};'
+            f'{pose.orientation.z:.6f};{pose.orientation.w:.6f}'
+        )
+
+    def _record_nav_origin(self):
+        map_name = get_current_map_name()
+        if self._latest_pose is not None and map_name:
+            self._last_nav_origin = {
+                'map_name': map_name,
+                'token': self._encode_return_here(self._latest_pose),
+            }
+
+    def _resolve_relative_nav(self, kind, map_name, has_prior_nav):
+        if kind == 'return_here' and has_prior_nav:
+            if self._latest_pose is None:
+                return None, 'Robot chưa có vị trí AMCL hiện tại nên chưa ghi nhớ được vị trí để quay lại.'
+            return ('vị trí hiện tại', [self._encode_return_here(self._latest_pose)]), None
+        if not self._last_nav_origin or self._last_nav_origin.get('map_name') != map_name:
+            return None, 'Chưa có vị trí xuất phát của chuyến đi trước trên bản đồ hiện tại để quay lại.'
+        return ('vị trí trước đó', [self._last_nav_origin['token']]), None
 
     def _resolve_conversation_destination(self, kind, name, map_name):
         waypoints, _ = load_waypoint_file(self._waypoints_file)
@@ -1836,6 +1868,7 @@ class RobotUI(QMainWindow):
                 return None, nav_err
 
         validated = []
+        seen_nav_step = False
         for raw in raw_steps:
             if not isinstance(raw, dict):
                 return None, 'Bước lệnh không hợp lệ.'
@@ -1843,14 +1876,23 @@ class RobotUI(QMainWindow):
             if mode == 'nav':
                 kind = raw.get('kind')
                 target = raw.get('target', '')
-                if kind not in ('waypoint', 'route'):
+                if kind in ('return_here', 'previous_pose'):
+                    resolved, err = self._resolve_relative_nav(kind, map_name, seen_nav_step)
+                    if err:
+                        return None, err
+                    label, sequence = resolved
+                    summary = f'Quay lại {label}'
+                elif kind in ('waypoint', 'route'):
+                    destination = self._resolve_conversation_destination(kind, target, map_name)
+                    if destination is None:
+                        target_type = 'lộ trình' if kind == 'route' else 'địa điểm'
+                        return None, f'Không tìm thấy {target_type} "{target}" phù hợp duy nhất trên bản đồ hiện tại.'
+                    label, sequence, _ = destination
+                    prefix = 'Chạy lộ trình' if kind == 'route' else 'Đi tới'
+                    summary = f'{prefix}: {label}'
+                else:
                     return None, 'Loại đích điều hướng không hợp lệ.'
-                destination = self._resolve_conversation_destination(kind, target, map_name)
-                if destination is None:
-                    target_type = 'lộ trình' if kind == 'route' else 'địa điểm'
-                    return None, f'Không tìm thấy {target_type} "{target}" phù hợp duy nhất trên bản đồ hiện tại.'
-                label, sequence, _ = destination
-                prefix = 'Chạy lộ trình' if kind == 'route' else 'Đi tới'
+                seen_nav_step = True
                 validated.append({
                     'mode': 'nav',
                     'nav_kind': kind,
@@ -1859,7 +1901,7 @@ class RobotUI(QMainWindow):
                     'nav_sequence': sequence,
                     'yumi_action': None,
                     'yumi_label': None,
-                    'summary': f'{prefix}: {label}',
+                    'summary': summary,
                 })
             elif mode == 'yumi':
                 action = str(raw.get('action') or '').strip().upper()
@@ -1879,19 +1921,28 @@ class RobotUI(QMainWindow):
             elif mode == 'parallel':
                 nav_info = raw.get('nav')
                 action = str(raw.get('yumi') or '').strip().upper()
-                if not isinstance(nav_info, dict) or nav_info.get('kind') not in ('waypoint', 'route'):
+                if not isinstance(nav_info, dict) or nav_info.get('kind') not in ('waypoint', 'route', 'return_here', 'previous_pose'):
                     return None, 'Lệnh song song thiếu thông tin đích di chuyển.'
                 if action not in YUMI_ACTIONS:
                     return None, f'Hành động YuMi không hỗ trợ: {action}.'
                 kind = nav_info['kind']
                 target = nav_info.get('target', '')
-                destination = self._resolve_conversation_destination(kind, target, map_name)
-                if destination is None:
-                    target_type = 'lộ trình' if kind == 'route' else 'địa điểm'
-                    return None, f'Không tìm thấy {target_type} "{target}" phù hợp duy nhất trên bản đồ hiện tại.'
-                label, sequence, _ = destination
                 yumi_label = YUMI_ACTIONS[action]
-                prefix = 'chạy lộ trình' if kind == 'route' else 'đi tới'
+                if kind in ('return_here', 'previous_pose'):
+                    resolved, err = self._resolve_relative_nav(kind, map_name, seen_nav_step)
+                    if err:
+                        return None, err
+                    label, sequence = resolved
+                    summary = f'Vừa quay lại {label} vừa YuMi thực hiện: {yumi_label}'
+                else:
+                    destination = self._resolve_conversation_destination(kind, target, map_name)
+                    if destination is None:
+                        target_type = 'lộ trình' if kind == 'route' else 'địa điểm'
+                        return None, f'Không tìm thấy {target_type} "{target}" phù hợp duy nhất trên bản đồ hiện tại.'
+                    label, sequence, _ = destination
+                    prefix = 'chạy lộ trình' if kind == 'route' else 'đi tới'
+                    summary = f'Vừa {prefix} {label} vừa YuMi thực hiện: {yumi_label}'
+                seen_nav_step = True
                 validated.append({
                     'mode': 'parallel',
                     'nav_kind': kind,
@@ -1900,13 +1951,15 @@ class RobotUI(QMainWindow):
                     'nav_sequence': sequence,
                     'yumi_action': action,
                     'yumi_label': yumi_label,
-                    'summary': f'Vừa {prefix} {label} vừa YuMi thực hiện: {yumi_label}',
+                    'summary': summary,
                 })
             else:
                 return None, f'Kiểu bước lệnh không hỗ trợ: {mode}.'
         return validated, None
 
     def _start_mission_plan(self, validated_steps):
+        if any(step.get('mode') in ('nav', 'parallel') for step in validated_steps):
+            self._record_nav_origin()
         self._mission_generation += 1
         self._mission_steps = [
             {
@@ -2088,13 +2141,16 @@ class RobotUI(QMainWindow):
         self._waypoints = self._load_waypoints()
         current_map = get_current_map_name()
         if (not isinstance(sequence, list) or not sequence
-                or any(resolve_waypoint(self._waypoints, key, current_map) is None
+                or any(not (isinstance(key, str) and key.startswith('__return_here__:'))
+                       and resolve_waypoint(self._waypoints, key, current_map) is None
                        for key in sequence)):
             warning_dialog(self, 'Không thể điều hướng',
                                 'Lộ trình trống hoặc có địa điểm không thuộc bản đồ hiện tại.')
             return False
         # Keep keys as a list: waypoint names may contain commas.
         self.cancel_navigation()
+        if not from_mission:
+            self._record_nav_origin()
         if from_mission and self._active_mission_step is not None:
             self._active_mission_step['nav_generation'] = self._navigation_generation
         self._waypoint_queue = list(sequence)

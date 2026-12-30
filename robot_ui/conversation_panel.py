@@ -47,7 +47,7 @@ ROBOT_RESPONSE_SCHEMA = {
                 'required': ['mode', 'nav_kind', 'nav_target', 'yumi_action'],
                 'properties': {
                     'mode': {'type': 'string', 'enum': ['nav', 'yumi', 'parallel']},
-                    'nav_kind': {'type': 'string', 'enum': ['', 'waypoint', 'route']},
+                    'nav_kind': {'type': 'string', 'enum': ['', 'waypoint', 'route', 'return_here', 'previous_pose']},
                     'nav_target': {'type': 'string'},
                     'yumi_action': {
                         'type': 'string',
@@ -66,6 +66,8 @@ def build_llm_instructions(context=None, language='vi'):
     waypoints = context.get('waypoints') or []
     routes = context.get('routes') or []
     yumi_actions = context.get('yumi_actions') or YUMI_ACTIONS
+    has_current_pose = bool(context.get('has_current_pose'))
+    has_previous_origin = bool(context.get('has_previous_origin'))
 
     wp_lines = []
     for item in waypoints:
@@ -96,16 +98,28 @@ def build_llm_instructions(context=None, language='vi'):
         '- "chat": mọi câu trò chuyện, chào hỏi, hỏi thông tin (không ra lệnh vận hành). Đặt steps=[] và điền câu trả lời ngắn gọn 1-3 câu vào reply.\n'
         'Quy tắc tạo mảng "steps" khi type="plan":\n'
         '- Mỗi phần tử đại diện 1 bước theo đúng thứ tự thực hiện:\n'
-        '  1) Di chuyển tuần tự: mode="nav", nav_kind="waypoint" hoặc "route", nav_target="<tên đích>", yumi_action="".\n'
+        '  1) Di chuyển tuần tự: mode="nav", nav_kind="waypoint"|"route"|"return_here"|"previous_pose", nav_target="<tên đích hoặc rỗng>", yumi_action="".\n'
         '  2) Chỉ hành động YuMi: mode="yumi", nav_kind="", nav_target="", yumi_action="PHATBANG"|"THATIM"|"NHAYMUA".\n'
         '  3) Làm đồng thời ("vừa đi tới X vừa làm Y", "trong lúc đi tới X thì làm Y"): '
-        'mode="parallel", nav_kind="waypoint"|"route", nav_target="<tên đích>", yumi_action="PHATBANG"|"THATIM"|"NHAYMUA".\n'
-        '- Hỗ trợ chuỗi nhiều bước tùy ý (ví dụ: "đi điểm 1 rồi thả tim, sau đó vừa đi điểm 2 vừa nhảy múa" -> 3 bước: nav(1), yumi(THATIM), parallel(nav(2), NHAYMUA)).\n'
+        'mode="parallel", nav_kind="waypoint"|"route"|"return_here"|"previous_pose", nav_target="<tên đích hoặc rỗng>", yumi_action="PHATBANG"|"THATIM"|"NHAYMUA".\n'
+        '- Ý nghĩa các giá trị nav_kind:\n'
+        '  * "waypoint" / "route": đi tới địa điểm hoặc lộ trình đã lưu, điền tên vào nav_target.\n'
+        '  * "return_here" (nav_target=""): dùng khi trong cùng một chuỗi lệnh nhiều bước, người dùng bảo robot quay về chính vị trí đang đứng lúc ra lệnh sau khi đã đi nơi khác (mọi cách diễn đạt tự nhiên tiếng Việt hoặc tiếng Anh, ví dụ: "quay trở lại đây", "quay lại chỗ này", "về lại chỗ đang đứng", "về chỗ ban đầu", "come back here", "return to where you are now"). Dùng được cả trong mode="nav" lẫn mode="parallel".\n'
+        '  * "previous_pose" (nav_target=""): dùng khi người dùng ra một lệnh độc lập ở câu sau bảo robot quay lại vị trí xuất phát của chuyến đi trước đó (ví dụ: "quay lại chỗ lúc nãy", "về lại chỗ cũ", "quay lại vị trí trước đó", "go back to where you came from"). Dùng được cả trong mode="nav" lẫn mode="parallel".\n'
+        '  * Tuyệt đối KHÔNG điền các chữ như "đây", "chỗ này", "chỗ cũ", "here" vào nav_target; hãy dùng đúng nav_kind="return_here" hoặc "previous_pose" với nav_target="".\n'
+        '- Hỗ trợ chuỗi nhiều bước tùy ý:\n'
+        '  * "đi đến phòng cô Tâm và quay trở lại đây" -> 2 bước: '
+        '[{"mode":"nav","nav_kind":"waypoint","nav_target":"x5.2.5","yumi_action":""}, '
+        '{"mode":"nav","nav_kind":"return_here","nav_target":"","yumi_action":""}].\n'
+        '  * "đi điểm 1 rồi thả tim, sau đó vừa đi điểm 2 vừa nhảy múa" -> 3 bước: nav(1), yumi(THATIM), parallel(nav(2), NHAYMUA).\n'
         '- Ánh xạ hành động YuMi hỗ trợ: '
         f'{yumi_text}. '
         '("phát bằng/trao bằng/give diploma" -> PHATBANG; "thả tim/trái tim/bắn tim/tạo hình trái tim/heart" -> THATIM; "nhảy múa/nhảy/múa/dance" -> NHAYMUA). '
         'Nếu người dùng yêu cầu hành động cánh tay KHÔNG nằm trong 3 mã này, KHÔNG bịa lệnh mà trả về type="chat" giải thích lịch sự rằng YuMi chỉ hỗ trợ Phát bằng, Thả tim và Nhảy múa.\n'
         f'- Bản đồ hiện tại: {map_name}.\n'
+        f'- Đang có vị trí AMCL hiện tại: {"có" if has_current_pose else "chưa có"}. '
+        f'Đã lưu vị trí xuất phát của chuyến đi trước: {"có" if has_previous_origin else "chưa có"}. '
+        '(Kể cả khi chưa có, vẫn trả về type="plan" với return_here/previous_pose để hệ thống kiểm tra và báo lỗi rõ ràng.)\n'
         f'- Các địa điểm (waypoint) hiện có: {wp_text}.\n'
         f'- Các lộ trình (route) hiện có: {route_text}.\n'
         '- Ưu tiên ghi nav_target khớp đúng tên địa điểm/lộ trình trong danh sách trên (ví dụ "vị trí số 1" -> khớp "Điểm 1" hoặc "1" nếu có). '
@@ -157,21 +171,33 @@ def validate_llm_response(raw_text):
         yumi_action = str(step.get('yumi_action') or '').strip().upper()
 
         if mode == 'nav':
-            if nav_kind not in ('waypoint', 'route') or not nav_target:
+            if nav_kind in ('return_here', 'previous_pose'):
+                normalized.append({'mode': 'nav', 'kind': nav_kind, 'target': ''})
+            elif nav_kind in ('waypoint', 'route') and nav_target:
+                normalized.append({'mode': 'nav', 'kind': nav_kind, 'target': nav_target})
+            else:
                 return {'type': 'chat', 'reply': 'Lệnh di chuyển chưa có đích đến rõ ràng.', 'steps': []}
-            normalized.append({'mode': 'nav', 'kind': nav_kind, 'target': nav_target})
         elif mode == 'yumi':
             if yumi_action not in YUMI_ACTIONS:
                 return {'type': 'chat', 'reply': 'YuMi hiện chỉ hỗ trợ các hành động: Phát bằng, Thả tim và Nhảy múa.', 'steps': []}
             normalized.append({'mode': 'yumi', 'action': yumi_action})
         elif mode == 'parallel':
-            if nav_kind not in ('waypoint', 'route') or not nav_target or yumi_action not in YUMI_ACTIONS:
+            if yumi_action not in YUMI_ACTIONS:
                 return {'type': 'chat', 'reply': 'Lệnh kết hợp cần cả đích di chuyển và hành động YuMi hợp lệ.', 'steps': []}
-            normalized.append({
-                'mode': 'parallel',
-                'nav': {'kind': nav_kind, 'target': nav_target},
-                'yumi': yumi_action,
-            })
+            if nav_kind in ('return_here', 'previous_pose'):
+                normalized.append({
+                    'mode': 'parallel',
+                    'nav': {'kind': nav_kind, 'target': ''},
+                    'yumi': yumi_action,
+                })
+            elif nav_kind in ('waypoint', 'route') and nav_target:
+                normalized.append({
+                    'mode': 'parallel',
+                    'nav': {'kind': nav_kind, 'target': nav_target},
+                    'yumi': yumi_action,
+                })
+            else:
+                return {'type': 'chat', 'reply': 'Lệnh kết hợp cần cả đích di chuyển và hành động YuMi hợp lệ.', 'steps': []}
         else:
             return {'type': 'chat', 'reply': 'Không hiểu kiểu bước điều khiển trong yêu cầu.', 'steps': []}
 
