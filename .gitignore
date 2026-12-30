@@ -7,3 +7,4 @@ build_*/
 install_*/
 log_*/
 /openai.key
+/.env

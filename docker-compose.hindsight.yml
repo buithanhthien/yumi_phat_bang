@@ -21,11 +21,29 @@ services:
       - /bin/sh
       - -c
       - |
-        if ! python -c "import socket; socket.create_connection(('api.openai.com', 443), timeout=5).close()" >/dev/null 2>&1; then
+        python -c "
+        import json, pathlib
+        base = pathlib.Path('/home/hindsight/.pg0/instances/hindsight')
+        meta = base / 'instance.json'
+        if meta.exists():
+            try:
+                raw = meta.read_bytes()
+                data = json.loads(raw.decode('utf-8')) if raw.strip() else None
+                if not isinstance(data, dict):
+                    raise ValueError('empty or non-object json')
+            except Exception as exc:
+                print(f'Removing corrupt/empty {meta}: {exc}', flush=True)
+                meta.unlink(missing_ok=True)
+        pid = base / 'data' / 'postmaster.pid'
+        if pid.exists():
+            print(f'Removing stale {pid} before startup', flush=True)
+            pid.unlink(missing_ok=True)
+        "
+        if ! python -c "import socket; socket.create_connection(('api.openai.com', 443), timeout=3).close()" >/dev/null 2>&1; then
           echo "Waiting for network access to api.openai.com before starting Hindsight."
         fi
-        until python -c "import socket; socket.create_connection(('api.openai.com', 443), timeout=5).close()" >/dev/null 2>&1; do
-          sleep 5
+        until python -c "import socket; socket.create_connection(('api.openai.com', 443), timeout=3).close()" >/dev/null 2>&1; do
+          sleep 2
         done
         exec /app/start-all.sh
     volumes:
@@ -36,10 +54,10 @@ services:
         - >-
           python -c "from urllib.request import urlopen;
           urlopen('http://127.0.0.1:8888/health', timeout=3).read()"
-      interval: 15s
-      timeout: 5s
-      retries: 8
-      start_period: 90s
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 60s
     logging:
       driver: local
       options:

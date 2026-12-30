@@ -1,10 +1,13 @@
 """Observe and control Docker; UI shutdown never stops the service."""
 
 from pathlib import Path
+import json
+import os
 import subprocess
 import tempfile
 import threading
-import json
+import urllib.error
+import urllib.request
 
 
 def safe_failure(output):
@@ -40,6 +43,7 @@ def _diagnosis(capture):
 class HindsightLifecycle:
     START_TIMEOUT = 300
     POLL_SECONDS = 5
+    FAST_POLL_SECONDS = 2
 
     def __init__(self, report=print, changed=None):
         self.root = Path(__file__).resolve().parents[1]
@@ -71,6 +75,30 @@ class HindsightLifecycle:
             output.seek(0)
             return output.read(128 * 1024)
 
+    def _api_port(self):
+        port = os.environ.get('HINDSIGHT_API_PORT', '').strip()
+        if port.isdigit():
+            return port
+        env_path = self.root / '.env'
+        try:
+            for line in env_path.read_text(encoding='utf-8').splitlines():
+                stripped = line.strip()
+                if stripped.startswith('HINDSIGHT_API_PORT='):
+                    value = stripped.split('=', 1)[1].strip().strip('"\'')
+                    if value.isdigit():
+                        return value
+        except OSError:
+            pass
+        return '8888'
+
+    def _http_healthy(self):
+        url = f'http://127.0.0.1:{self._api_port()}/health'
+        try:
+            with urllib.request.urlopen(url, timeout=1.0) as response:
+                return response.status == 200
+        except (urllib.error.URLError, OSError, ValueError):
+            return False
+
     def inspect(self):
         ids = self._execute(['docker', 'ps', '-a', '--filter', 'name=^/hindsight$',
                              '--format', '{{.ID}}']).strip()
@@ -85,7 +113,8 @@ class HindsightLifecycle:
             raise RuntimeError('docker-state-invalid') from None
         if status in ('exited', 'created'):
             return 'off'
-        if status == 'running' and health == 'healthy':
+        if status == 'running' and (
+                health == 'healthy' or (health != 'unhealthy' and self._http_healthy())):
             return 'on'
         if status in ('running', 'restarting') and health != 'unhealthy':
             return 'starting'
@@ -144,7 +173,10 @@ class HindsightLifecycle:
                     self._pending = None
                 if not interrupted:
                     self._publish(state, error)
-            self._wake.wait(self.POLL_SECONDS)
+            wait_seconds = (self.FAST_POLL_SECONDS
+                            if self.state in ('checking', 'starting', 'stopping')
+                            else self.POLL_SECONDS)
+            self._wake.wait(wait_seconds)
             self._wake.clear()
 
     def wait_until_ready(self):
