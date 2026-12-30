@@ -43,9 +43,22 @@ QWidget#startup-root QPushButton#voice-btn { background: %(yellow)s; color: %(bl
 QWidget#startup-root QPushButton#voice-btn:hover { background: #ffe293; }
 QWidget#startup-root QPushButton#voice-btn:checked { background: %(blue)s; color: white; border-color: %(blue)s; }
 QWidget#startup-root QPushButton#voice-btn:disabled { background: %(yellow)s; color: %(blue)s; border-color: %(yellow)s; }
-QWidget#startup-root QPushButton#interrupt-btn { background: %(red)s; color: white; border: 2px solid %(red)s; min-height: 48px; font-size: 26px; font-weight: 700; border-radius: 12px; }
+QWidget#startup-root QPushButton#interrupt-btn { background: %(red)s; color: white; border: 2px solid %(red)s; min-height: 54px; font-size: 21px; font-weight: 800; border-radius: 12px; padding: 4px 6px; }
 QWidget#startup-root QPushButton#interrupt-btn:hover { background: #941a28; }
 QWidget#startup-root QPushButton#interrupt-btn:pressed { background: #711320; border-color: #ffb8c0; }
+QWidget#startup-root QFrame#safety-card { background: #fef2f2; border: 2px solid #dc2626; border-radius: 14px; }
+QWidget#startup-root QFrame#safety-card[state="locked"] { background: #fee2e2; border: 3px solid #b91c1c; }
+QWidget#startup-root QLabel#safety-title { color: #b91c1c; font-size: 14px; font-weight: 800; background: transparent; border: none; }
+QWidget#startup-root QLabel#safety-desc { color: #7f1d1d; font-size: 13px; background: transparent; border: none; }
+QWidget#startup-root QLabel#safety-badge { border-radius: 8px; padding: 4px 8px; font-size: 13px; font-weight: 700; }
+QWidget#startup-root QLabel#safety-badge[state="ready"] { background: #dcfce7; color: #15803d; border: 1px solid #86efac; }
+QWidget#startup-root QLabel#safety-badge[state="locked"] { background: #fecaca; color: #991b1b; border: 1px solid #ef4444; }
+QWidget#startup-root QPushButton#resume-btn { background: white; color: #15803d; border: 2px solid #16a34a; border-radius: 10px; min-height: 46px; font-size: 17px; font-weight: 700; padding: 4px 6px; }
+QWidget#startup-root QPushButton#resume-btn:hover { background: #dcfce7; }
+QWidget#startup-root QPushButton#resume-btn:pressed { background: #bbf7d0; }
+QWidget#startup-root QPushButton#resume-btn[state="locked"] { background: #16a34a; color: white; border: 2px solid #15803d; }
+QWidget#startup-root QPushButton#resume-btn[state="locked"]:hover { background: #15803d; }
+QWidget#startup-root QPushButton#resume-btn[state="locked"]:pressed { background: #166534; }
 QWidget#startup-root QPushButton#interrupt-btn:focus, QWidget#startup-root QPushButton#voice-btn:focus { border-color: %(yellow)s; }
 QWidget#startup-root QPushButton#send-btn { background: %(yellow)s; color: %(blue)s; border-color: %(yellow)s; font-weight: 600; }
 QWidget#startup-root QPushButton#send-btn:hover { background: #ffe293; }
@@ -63,6 +76,9 @@ QWidget#startup-root QWidget#voice-panel QLabel#muted { color: #e2e9fc; }
 QWidget#startup-root QWidget#voice-panel QLabel { color: white; }
 QWidget#startup-root QPushButton#voice-btn:checked { background: %(yellow)s; color: %(blue)s; border-color: %(yellow)s; }
 QWidget#startup-root QPushButton#voice-btn:pressed { background: #ffe293; color: %(blue)s; }
+QWidget#startup-root QPushButton#voice-btn[state="interrupt"] { background: #ea580c; color: white; border: 2px solid #c2410c; }
+QWidget#startup-root QPushButton#voice-btn[state="interrupt"]:hover { background: #dc4c05; }
+QWidget#startup-root QPushButton#voice-btn[state="interrupt"]:pressed { background: #c2410c; border-color: #fed7aa; }
 QWidget#startup-root QLabel#clock { background: white; border: 1px solid %(line)s; border-radius: 8px; padding: 12px; }
 QWidget#quick-panel { background: %(sidebar)s; border-left: 1px solid %(line)s; }
 QWidget#quick-panel QLabel#quick-title { color: %(blue)s; font-size: 22px; font-weight: 700; }
@@ -163,8 +179,12 @@ TEXT = {
         reestimate='Định vị lại',
         language='Ngôn ngữ',
         developer='Developer',
-        stop='■  DỪNG',
+        stop='■  DỪNG ROBOT',
         resume='Cho phép chạy lại',
+        safety_title='⚠  AN TOÀN DI CHUYỂN',
+        safety_desc='Dừng khẩn cấp hoặc mở khóa chạy lại robot',
+        safety_ready='● Sẵn sàng di chuyển',
+        safety_locked='● ĐANG KHÓA DỪNG',
         hint_rviz='Đặt vị trí ban đầu của robot trong RViz.',
         exit='Thoát',
         voice_title='Điều khiển giọng nói',
@@ -177,7 +197,7 @@ TEXT = {
         listen_button='Bắt đầu nghe',
         listening_button='Gửi giọng nói',
         thinking_button='Đang nghĩ…',
-        speaking_button='Đang trả lời…',
+        speaking_button='Ngắt lời',
         ready='Nhập tin nhắn hoặc bấm Mic để nói.',
         listening='Yumi đang nghe. Bấm Gửi giọng nói để kết thúc.',
         processing_voice='Yumi đang xử lý giọng nói…',
@@ -225,8 +245,12 @@ TEXT = {
         reestimate='Relocalize',
         language='Language',
         developer='Developer',
-        stop='■  STOP',
+        stop='■  STOP ROBOT',
         resume='Resume',
+        safety_title='⚠  ROBOT SAFETY',
+        safety_desc='Emergency stop or unlock robot movement',
+        safety_ready='● Ready to move',
+        safety_locked='● STOP LOCKED',
         hint_rviz='Set the robot initial pose in RViz.',
         exit='Exit',
         voice_title='Voice control',
@@ -239,7 +263,7 @@ TEXT = {
         listen_button='Start listening',
         listening_button='Send voice',
         thinking_button='Thinking…',
-        speaking_button='Speaking…',
+        speaking_button='Interrupt',
         ready='Type a message or press Mic to speak.',
         listening='Yumi is listening. Press Send voice to finish.',
         processing_voice='Yumi is processing speech…',

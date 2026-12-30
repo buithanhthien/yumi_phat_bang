@@ -219,9 +219,9 @@
             "tuyen_dung": "https://feet.iuh.edu.vn/news.html@297@Thong-tin-tuyen-dung"
         }
     },
-    "robot_be_son": {
-        "ten": "Bé Xoài",
-        "mo_ta": "Robot Bé Xoài là robot tự hành được phát triển bởi sinh viên Đại học Công nghiệp Thành phố Hồ Chí Minh (IUH)",
+    "robot_yumi": {
+        "ten": "Yumi (Mi / My)",
+        "mo_ta": "Robot Yumi (thường gọi là Mi hoặc My) là robot di động tự hành thông minh kết hợp cánh tay robot Yumi và nền tảng AMR, phát triển tại Khoa Công nghệ Điện, Đại học Công nghiệp Thành phố Hồ Chí Minh (IUH).",
         "cong_nghe": [
             "ROS 2",
             "Nav2 (điều hướng tự động)",

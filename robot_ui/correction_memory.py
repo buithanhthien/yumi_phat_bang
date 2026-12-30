@@ -3,8 +3,10 @@
 import hashlib
 import json
 import os
+import queue
 import re
 import sqlite3
+import threading
 from pathlib import Path
 
 try:
@@ -28,12 +30,16 @@ class MemoryUnavailable(RuntimeError):
         } else "invalid-response"
 
 
+def _chat_completion_options(model):
+    return {"reasoning_effort": "none"} if model == "gpt-6-luna" else {}
+
+
 class CorrectionMemory:
     def __init__(self, storage_path=None):
         self.enabled = os.getenv("HINDSIGHT_ENABLED", "true").lower() in ("true", "1", "yes")
         port = os.getenv("HINDSIGHT_API_PORT", "8888")
         base = os.getenv("HINDSIGHT_URL", f"http://127.0.0.1:{port}")
-        bank = os.getenv("HINDSIGHT_BANK_ID", "beson-corrections")
+        bank = os.getenv("HINDSIGHT_BANK_ID", "bot-correction")
         self.url = f"{base.rstrip('/')}/v1/default/banks/{quote(bank, safe='')}"
         self.session = {}
         self.warning = ""
@@ -41,6 +47,10 @@ class CorrectionMemory:
         self._pending = {}
         self._retried = set()
         self._outbox = None
+        self._bank_ready = False
+        self._sync_lock = threading.RLock()
+        self._sync_queue = queue.Queue()
+        self._sync_thread = None
         if self.enabled and storage_path is not False:
             path = storage_path or os.getenv("HINDSIGHT_PENDING_PATH") or (
                 Path(__file__).resolve().parents[1] / ".local" / "hindsight-pending.sqlite3")
@@ -50,6 +60,64 @@ class CorrectionMemory:
                 self.session.update(self._pending)
             except (OSError, sqlite3.Error, ValueError):
                 print("[CHAT MEMORY] pending_load=failed")
+
+    def _ensure_bank(self):
+        if self._bank_ready:
+            return
+        # Create an empty bank on first use; PUT is idempotent across UI workers.
+        self._request("PUT", "", {"name": "Bot corrections"})
+        self._bank_ready = True
+
+    def _ensure_sync_worker(self):
+        with self._sync_lock:
+            if self._sync_thread is None or not self._sync_thread.is_alive():
+                self._sync_thread = threading.Thread(
+                    target=self._sync_loop, name="hindsight-sync", daemon=True
+                )
+                self._sync_thread.start()
+
+    def _sync_loop(self):
+        while True:
+            record, retain_metadata = self._sync_queue.get()
+            try:
+                self._ensure_bank()
+                self.retain(record["text"], record["document_id"], retain_metadata)
+                self._acknowledge(record)
+                print("[CHAT MEMORY] retain_async=confirmed")
+            except MemoryUnavailable as exc:
+                if exc.category in ("connection", "http-client"):
+                    self._bank_ready = False
+                print(f"[CHAT MEMORY] retain_async_error={exc.category}")
+            except Exception as exc:
+                print(f"[CHAT MEMORY] retain_async_error={type(exc).__name__}")
+            finally:
+                self._sync_queue.task_done()
+
+    def _enqueue_sync(self, record, retain_metadata):
+        snapshot = json.loads(json.dumps(record, ensure_ascii=False))
+        meta_snapshot = json.loads(json.dumps(retain_metadata, ensure_ascii=False))
+        self._sync_queue.put((snapshot, meta_snapshot))
+        self._ensure_sync_worker()
+
+    def _schedule_pending_retry(self):
+        for document_id, record in list(self._pending.items()):
+            if document_id in self._retried:
+                continue
+            self._retried.add(document_id)
+            self._enqueue_sync(record, dict(record.get("metadata") or {}))
+            break  # Bound work per turn; never flood the background queue.
+
+    def flush_pending(self, timeout=30.0):
+        """Wait for queued background Hindsight writes to finish."""
+        done = threading.Event()
+
+        def waiter():
+            self._sync_queue.join()
+            done.set()
+
+        t = threading.Thread(target=waiter, daemon=True)
+        t.start()
+        return done.wait(timeout=timeout)
 
     def _queue(self, record):
         if self._outbox is None:
@@ -131,12 +199,16 @@ class CorrectionMemory:
             raise MemoryUnavailable(category=category) from exc
 
     def recall(self, query):
-        # Create an empty bank on first use; PUT is idempotent across UI workers.
-        self._request("PUT", "", {"name": "Be Xoai corrections"})
-        data = self._request("POST", "/memories/recall", {
-            "query": query, "budget": "mid", "max_tokens": 2048,
-            "types": ["world", "experience"],
-        })
+        self._ensure_bank()
+        try:
+            data = self._request("POST", "/memories/recall", {
+                "query": query, "budget": "mid", "max_tokens": 2048,
+                "types": ["world", "experience"],
+            })
+        except MemoryUnavailable as exc:
+            if exc.category in ("connection", "http-client"):
+                self._bank_ready = False
+            raise
         results = data.get("results")
         if not isinstance(results, list) or any(not isinstance(r, dict) for r in results):
             raise MemoryUnavailable("Invalid recall response")
@@ -260,7 +332,7 @@ class CorrectionMemory:
                 "context": "Explicit factual correction supplied by the robot operator",
                 "metadata": stored_metadata,
             }],
-        }, timeout=120)
+        }, timeout=45)
         if data.get("success") is not True or data.get("async") is not False:
             raise MemoryUnavailable("Retention not confirmed")
 
@@ -289,7 +361,7 @@ class CorrectionMemory:
                     raise MemoryUnavailable(category="startup-not-ready")
                 memories = self.recall(recall_query or question)
                 if not teaching_task:
-                    self._retry_one_pending()
+                    self._schedule_pending_retry()
             except MemoryUnavailable as exc:
                 print(f"[CHAT MEMORY] recall_error={exc.category}")
                 available = False
@@ -312,12 +384,15 @@ class CorrectionMemory:
               f"candidates={recalled_count} scoped_or_unfiltered={len(memories)} "
               f"supplements={len(supplements)} dropped={recalled_count-len(memories)-len(supplements)}")
         self.last_evidence = memories + supplements
+        if not teaching_task and not allow_updates and not memories and not supplements:
+            return None
         local_items = self._local_evidence_items(local_evidence)
 
         teaching_task = teaching_task and allow_updates
         fields = ("action", "fact", "document_id", "answer")
         response = client.chat.completions.create(
             model=model,
+            **_chat_completion_options(model),
             messages=[{
                 "role": "system",
                 "content": (
@@ -421,8 +496,8 @@ class CorrectionMemory:
                                **{key: {"type": "string"} for key in fields[1:]},
                            }, "required": list(fields) + ["provenance", "derivation", "local_relation"]},
             }},
-            max_completion_tokens=1500,
-            timeout=45,
+            max_completion_tokens=600,
+            timeout=25,
         )
         decision = json.loads(response.choices[0].message.content or "{}")
         # Both groups are known documents for revision bookkeeping. Their distinct
@@ -523,17 +598,12 @@ class CorrectionMemory:
         queued = self._queue(self.session[document_id])
         self._retried.add(document_id)
         if available:
-            try:
-                self.retain(fact, document_id, {**stored_metadata, **(correction_scope or {})})
-                self._acknowledge(self.session[document_id])
-            except MemoryUnavailable as exc:
-                print(f"[CHAT MEMORY] retain_error={exc.category}")
-                available = False
-        print("[CHAT MEMORY] retain=" + ("confirmed" if available else
-                                        "pending_local" if queued else "session_only"))
-        if available:
+            retain_metadata = {**stored_metadata, **(correction_scope or {})}
+            self._enqueue_sync(self.session[document_id], retain_metadata)
+            print("[CHAT MEMORY] retain=queued_async")
             return ("I have saved this information to long-term memory: " if english else
                     "Mình đã lưu thông tin này vào bộ nhớ lâu dài: ") + fact
+        print("[CHAT MEMORY] retain=" + ("pending_local" if queued else "session_only"))
         if queued:
             return (("I saved this information on this machine, pending Hindsight confirmation: "
                      if english else "Mình đã lưu thông tin này trên máy, đang chờ Hindsight xác nhận: ")

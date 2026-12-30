@@ -19,7 +19,7 @@ import html
 from pathlib import Path
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QGridLayout, QPushButton, QLabel, QTextEdit, QStackedWidget,
-    QButtonGroup, QMessageBox, QDialog)
+    QButtonGroup, QMessageBox, QDialog, QFrame)
 from PyQt6.QtCore import QTimer, Qt, QSize, pyqtSignal, QObject
 from PyQt6.QtGui import QFont, QTextCursor
 from ament_index_python.packages import PackageNotFoundError, get_package_prefix
@@ -62,6 +62,7 @@ from controller_dialog import (
     set_selected_controller_id,
 )
 from hindsight_lifecycle import HindsightLifecycle
+from system_control import check_system_command_safety, execute_system_command, is_fast_path_command
 
 # ── Global relocalization tuning constants ──────────────────────────────────
 ANGULAR_SPEED        = 0.314
@@ -232,6 +233,8 @@ QUICK_SLOT_WORD_TO_NUM = {normalize_name(word): str(slot) for slot, word in QUIC
 
 class RobotUI(QMainWindow):
     learning_status = pyqtSignal(str, str)
+    _system_step_finished = pyqtSignal(int, bool, str)
+    _standalone_system_finished = pyqtSignal(bool, str)
 
     def __init__(self):
         super().__init__()
@@ -239,6 +242,8 @@ class RobotUI(QMainWindow):
         self._closed = False
         self.hindsight = HindsightLifecycle(changed=self.learning_status.emit)
         self.learning_status.connect(self._update_learning_status)
+        self._system_step_finished.connect(self._on_system_step_finished)
+        self._standalone_system_finished.connect(self._on_standalone_system_finished)
         QApplication.instance().aboutToQuit.connect(self.hindsight.stop)
         self.localization_worker = None
         self.localization_thread = None
@@ -360,15 +365,39 @@ class RobotUI(QMainWindow):
         self.btn_dev.clicked.connect(self.open_developer_mode)
         menu.addWidget(self.btn_dev)
         menu.addStretch()
-        self.stop_button = QPushButton('■  DỪNG')
+        self._safety_card = QFrame()
+        self._safety_card.setObjectName('safety-card')
+        self._safety_card.setProperty('state', 'ready')
+        safety_layout = QVBoxLayout(self._safety_card)
+        safety_layout.setContentsMargins(12, 10, 12, 12)
+        safety_layout.setSpacing(7)
+        self._safety_title_label = QLabel('⚠  AN TOÀN DI CHUYỂN')
+        self._safety_title_label.setObjectName('safety-title')
+        self._safety_title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        safety_layout.addWidget(self._safety_title_label)
+        self._safety_desc_label = QLabel('Dừng khẩn cấp hoặc mở khóa chạy lại robot')
+        self._safety_desc_label.setObjectName('safety-desc')
+        self._safety_desc_label.setWordWrap(True)
+        self._safety_desc_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        safety_layout.addWidget(self._safety_desc_label)
+        self._safety_badge_label = QLabel('● Sẵn sàng di chuyển')
+        self._safety_badge_label.setObjectName('safety-badge')
+        self._safety_badge_label.setProperty('state', 'ready')
+        self._safety_badge_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        safety_layout.addWidget(self._safety_badge_label)
+        self.stop_button = QPushButton('■  DỪNG ROBOT')
         self.stop_button.setObjectName('interrupt-btn')
-        self.stop_button.setMinimumHeight(54)
+        self.stop_button.setMinimumHeight(58)
         self.stop_button.clicked.connect(self.stop_robot)
-        menu.addWidget(self.stop_button)
+        safety_layout.addWidget(self.stop_button)
         self.resume_button = QPushButton('Cho phép chạy lại')
-        self.resume_button.setMinimumHeight(44)
+        self.resume_button.setObjectName('resume-btn')
+        self.resume_button.setProperty('state', 'ready')
+        self.resume_button.setMinimumHeight(46)
         self.resume_button.clicked.connect(self.resume_robot)
-        menu.addWidget(self.resume_button)
+        safety_layout.addWidget(self.resume_button)
+        menu.addWidget(self._safety_card)
+        menu.addSpacing(6)
         self._hint_label = QLabel('Đặt vị trí ban đầu của robot trong RViz.')
         self._hint_label.setWordWrap(True)
         menu.addWidget(self._hint_label)
@@ -1132,6 +1161,7 @@ class RobotUI(QMainWindow):
         self.btn_dev.setText(t['developer'])
         self.stop_button.setText(t['stop'])
         self.resume_button.setText(t['resume'])
+        self._render_safety_status()
         self._hint_label.setText(t['hint_rviz'])
         self.exit_button.setText(t['exit'])
         self.header_title_label.setText(t['title'])
@@ -1220,10 +1250,29 @@ class RobotUI(QMainWindow):
         except (ValueError, TypeError):
             pass
 
+    def _render_safety_status(self, now=None):
+        if not hasattr(self, '_safety_card'):
+            return
+        t = startup_text(get_language())
+        stamp = time.monotonic() if now is None else now
+        fresh = self._arbiter is not None and stamp - self._arbiter_stamp < 1.0
+        locked = bool(self._stop_requested or (fresh and self._arbiter.get('emergency_stop')))
+        state = 'locked' if locked else 'ready'
+        self._safety_title_label.setText(t['safety_title'])
+        self._safety_desc_label.setText(t['safety_desc'])
+        self._safety_badge_label.setText(t['safety_locked'] if locked else t['safety_ready'])
+        self.stop_button.setText(t['stop'])
+        self.resume_button.setText(t['resume'])
+        for widget in (self._safety_card, self._safety_badge_label, self.resume_button):
+            if widget.property('state') != state:
+                widget.setProperty('state', state)
+                repolish(widget)
+
     def stop_robot(self):
         if self.localization_worker is not None:
             self.localization_worker.stop()
         self._stop_requested = True
+        self._render_safety_status()
         self._abort_mission('Đã yêu cầu dừng robot.', cancel_nav=False)
         self._cancel_nav2_goals()
         self.navigation_label.setText('Đã yêu cầu hủy hành trình Nav2; PS2 được giữ nguyên.')
@@ -1242,6 +1291,7 @@ class RobotUI(QMainWindow):
             self.log('Chờ Nav2 xác nhận hủy trước khi cho phép chạy lại.')
             return
         self._stop_requested = False
+        self._render_safety_status()
         self.log('Đã cho phép chọn hành trình Nav2 mới. Hành trình cũ không tự chạy tiếp.')
 
     def _cancel_all_done(self, future):
@@ -1512,6 +1562,7 @@ class RobotUI(QMainWindow):
             self._rviz_view.set_goal_enabled(not self._docking_busy())
         ready = self._nav_client.server_is_ready()
         fresh = self._arbiter is not None and now - self._arbiter_stamp < 1.0
+        self._render_safety_status(now)
         nav_starting = self._nav_process is not None and self._nav_process.poll() is None
         if self._stop_requested and (ready or nav_starting):
             confirmed = (not self._navigation_busy() and self._cancel_all_future is not None
@@ -1953,6 +2004,24 @@ class RobotUI(QMainWindow):
                     'yumi_label': yumi_label,
                     'summary': summary,
                 })
+            elif mode == 'system':
+                command = str(raw.get('command') or '').strip()
+                if not command:
+                    return None, 'Lệnh điều khiển hệ thống chưa rõ ràng.'
+                safe, reason = check_system_command_safety(command, language=get_language())
+                if not safe:
+                    return None, reason
+                validated.append({
+                    'mode': 'system',
+                    'nav_kind': None,
+                    'nav_target': None,
+                    'nav_label': None,
+                    'nav_sequence': None,
+                    'yumi_action': None,
+                    'yumi_label': None,
+                    'system_command': command,
+                    'summary': f'Điều khiển hệ thống: {command}',
+                })
             else:
                 return None, f'Kiểu bước lệnh không hỗ trợ: {mode}.'
         return validated, None
@@ -1964,8 +2033,9 @@ class RobotUI(QMainWindow):
         self._mission_steps = [
             {
                 **step,
-                'nav_done': step['mode'] == 'yumi',
-                'yumi_done': step['mode'] == 'nav',
+                'nav_done': step['mode'] in ('yumi', 'system'),
+                'yumi_done': step['mode'] in ('nav', 'system'),
+                'system_done': step['mode'] != 'system',
                 'yumi_dispatched': False,
                 'nav_generation': None,
             }
@@ -1985,6 +2055,18 @@ class RobotUI(QMainWindow):
         step = self._mission_steps.pop(0)
         self._active_mission_step = step
         self.log(f"[mission] Bắt đầu bước: {step['summary']}")
+
+        if step['mode'] == 'system':
+            command = step['system_command']
+            language = get_language()
+
+            def _run_step():
+                ok, msg, method = execute_system_command(command, language=language, timeout=60)
+                if not self._closed:
+                    self._system_step_finished.emit(mission_gen, ok, f'{msg}' if msg else f'[{method}]')
+
+            threading.Thread(target=_run_step, name='yumi-system-step', daemon=True).start()
+            return True
 
         if step['mode'] == 'yumi':
             yumi_err = self._yumi_precheck_error()
@@ -2060,11 +2142,34 @@ class RobotUI(QMainWindow):
         if self._mission_busy():
             self._abort_mission(f'Mất kết nối TCP tới YuMi ({detail}).', cancel_nav=True)
 
+    def _on_system_step_finished(self, mission_gen, ok, msg):
+        if mission_gen != self._mission_generation or self._closing or self._closed:
+            return
+        step = self._active_mission_step
+        if step is None or step['mode'] != 'system':
+            return
+        self.log(f'[system] {msg}')
+        if hasattr(self, '_conversation') and self._conversation is not None:
+            self._conversation.notify_async_reply(msg)
+        if not ok:
+            self._abort_mission(msg, cancel_nav=False)
+            return
+        step['system_done'] = True
+        self._check_active_mission_step_complete()
+
+    def _on_standalone_system_finished(self, ok, msg):
+        if self._closing or self._closed:
+            return
+        prefix = 'ok' if ok else 'err'
+        self.log(f'[system:{prefix}] {msg}')
+        if hasattr(self, '_conversation') and self._conversation is not None:
+            self._conversation.notify_async_reply(msg)
+
     def _check_active_mission_step_complete(self):
         step = self._active_mission_step
         if step is None:
             return
-        if step['nav_done'] and step['yumi_done']:
+        if step['nav_done'] and step['yumi_done'] and step.get('system_done', True):
             self.log(f"[mission] Hoàn tất bước: {step['summary']}")
             self._active_mission_step = None
             mission_gen = self._mission_generation
@@ -2090,6 +2195,36 @@ class RobotUI(QMainWindow):
                 validated, error = self._validate_mission_plan(name, map_name)
                 if error:
                     return error
+                has_robot_motion = any(s['mode'] in ('nav', 'yumi', 'parallel') for s in validated)
+                if not has_robot_motion:
+                    language = get_language()
+                    if len(validated) == 1 and is_fast_path_command(validated[0]['system_command']):
+                        ok, msg, method = execute_system_command(
+                            validated[0]['system_command'], language=language, timeout=60
+                        )
+                        self.log(f'[system:{method}] {msg}')
+                        return msg
+
+                    commands = [s['system_command'] for s in validated]
+
+                    def _run_standalone():
+                        messages = []
+                        all_ok = True
+                        for cmd in commands:
+                            ok, msg, method = execute_system_command(cmd, language=language, timeout=60)
+                            messages.append(msg)
+                            if not ok:
+                                all_ok = False
+                                break
+                        final_msg = ' '.join(m for m in messages if m).strip()
+                        if not self._closed:
+                            self._standalone_system_finished.emit(all_ok, final_msg)
+
+                    threading.Thread(target=_run_standalone, name='yumi-system-cmd', daemon=True).start()
+                    first_cmd = commands[0]
+                    if language == 'en':
+                        return f'Working on: {first_cmd}. I will let you know when it is done.'
+                    return f'Mình đang nhờ hệ thống thực hiện: {first_cmd}. Xong mình sẽ báo lại ngay.'
                 summary_lines = [f'{idx}. {step["summary"]}' for idx, step in enumerate(validated, 1)]
                 prompt = 'Thực hiện chuỗi lệnh sau?\n\n' + '\n'.join(summary_lines)
                 if not confirm_dialog(self, 'Xác nhận lệnh điều khiển', prompt):

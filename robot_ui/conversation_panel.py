@@ -1,4 +1,5 @@
 """Text and voice conversation with OpenAI intent/plan parsing, memory, and local/web knowledge."""
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
 import os
@@ -23,7 +24,7 @@ from iuh_local_search import IuhLocalSearch
 from language_config import get_language
 from mango_companion import Activity, MangoCompanion
 from startup_icons import startup_icon
-from startup_style import startup_text
+from startup_style import repolish, startup_text
 from virtual_keyboard import VirtualKeyboard
 from web_fact_cache import SOURCE_POLICY, WebFactCache, collect_web_facts
 from web_sources import extract_web_sources, format_answer_sources
@@ -44,16 +45,17 @@ ROBOT_RESPONSE_SCHEMA = {
             'items': {
                 'type': 'object',
                 'additionalProperties': False,
-                'required': ['mode', 'nav_kind', 'nav_target', 'yumi_action'],
                 'properties': {
-                    'mode': {'type': 'string', 'enum': ['nav', 'yumi', 'parallel']},
+                    'mode': {'type': 'string', 'enum': ['nav', 'yumi', 'parallel', 'system']},
                     'nav_kind': {'type': 'string', 'enum': ['', 'waypoint', 'route', 'return_here', 'previous_pose']},
                     'nav_target': {'type': 'string'},
                     'yumi_action': {
                         'type': 'string',
                         'enum': ['', 'PHATBANG', 'THATIM', 'NHAYMUA'],
                     },
+                    'system_command': {'type': 'string'},
                 },
+                'required': ['mode', 'nav_kind', 'nav_target', 'yumi_action', 'system_command'],
             },
         },
     },
@@ -94,14 +96,20 @@ def build_llm_instructions(context=None, language='vi'):
         'Quy tắc phân loại trường "type":\n'
         '- "stop": khi người dùng yêu cầu dừng robot hoặc hủy di chuyển hiện tại (reply="", steps=[]).\n'
         '- "plan": khi người dùng ra lệnh điều khiển di chuyển mobile robot, điều khiển cánh tay YuMi, '
+        'điều khiển máy tính/hệ điều hành (mở YouTube, mở web/app, chỉnh âm lượng, kiểm tra hệ thống...), '
         'hoặc kết hợp cả hai (tuần tự nhiều bước hoặc đồng thời "vừa ... vừa ..."). Đặt reply="".\n'
-        '- "chat": mọi câu trò chuyện, chào hỏi, hỏi thông tin (không ra lệnh vận hành). Đặt steps=[] và điền câu trả lời ngắn gọn 1-3 câu vào reply.\n'
+        '- "chat": mọi câu trò chuyện, chào hỏi, hỏi thông tin/kiến thức (không ra lệnh vận hành hay hệ thống). '
+        'Lưu ý: câu hỏi kiến thức về web/ứng dụng (ví dụ "YouTube là gì?") là type="chat", KHÔNG phải mode="system". '
+        'Đặt steps=[] và điền câu trả lời ngắn gọn 1-3 câu vào reply.\n'
         'Quy tắc tạo mảng "steps" khi type="plan":\n'
-        '- Mỗi phần tử đại diện 1 bước theo đúng thứ tự thực hiện:\n'
-        '  1) Di chuyển tuần tự: mode="nav", nav_kind="waypoint"|"route"|"return_here"|"previous_pose", nav_target="<tên đích hoặc rỗng>", yumi_action="".\n'
-        '  2) Chỉ hành động YuMi: mode="yumi", nav_kind="", nav_target="", yumi_action="PHATBANG"|"THATIM"|"NHAYMUA".\n'
+        '- Mỗi phần tử đại diện 1 bước theo đúng thứ tự thực hiện (luôn đặt system_command="" cho các bước nav/yumi/parallel):\n'
+        '  1) Di chuyển tuần tự: mode="nav", nav_kind="waypoint"|"route"|"return_here"|"previous_pose", nav_target="<tên đích hoặc rỗng>", yumi_action="", system_command="".\n'
+        '  2) Chỉ hành động YuMi: mode="yumi", nav_kind="", nav_target="", yumi_action="PHATBANG"|"THATIM"|"NHAYMUA", system_command="".\n'
         '  3) Làm đồng thời ("vừa đi tới X vừa làm Y", "trong lúc đi tới X thì làm Y"): '
-        'mode="parallel", nav_kind="waypoint"|"route"|"return_here"|"previous_pose", nav_target="<tên đích hoặc rỗng>", yumi_action="PHATBANG"|"THATIM"|"NHAYMUA".\n'
+        'mode="parallel", nav_kind="waypoint"|"route"|"return_here"|"previous_pose", nav_target="<tên đích hoặc rỗng>", yumi_action="PHATBANG"|"THATIM"|"NHAYMUA", system_command="".\n'
+        '  4) Điều khiển hệ thống/máy tính ("mở YouTube", "mở nhạc X trên YouTube", "đóng trình duyệt", "tăng âm lượng", "kiểm tra dung lượng ổ đĩa"...): '
+        'mode="system", nav_kind="", nav_target="", yumi_action="", system_command="<lệnh hệ thống ngắn gọn giữ nguyên ý người dùng>". '
+        'Hỗ trợ cả lệnh đứng riêng lẫn ghép chuỗi với robot (ví dụ "đi tới điểm 1 rồi mở YouTube" -> 2 bước: [nav(1), system("mở YouTube")]).\n'
         '- Ý nghĩa các giá trị nav_kind:\n'
         '  * "waypoint" / "route": đi tới địa điểm hoặc lộ trình đã lưu, điền tên vào nav_target.\n'
         '  * "return_here" (nav_target=""): dùng khi trong cùng một chuỗi lệnh nhiều bước, người dùng bảo robot quay về chính vị trí đang đứng lúc ra lệnh sau khi đã đi nơi khác (mọi cách diễn đạt tự nhiên tiếng Việt hoặc tiếng Anh, ví dụ: "quay trở lại đây", "quay lại chỗ này", "về lại chỗ đang đứng", "về chỗ ban đầu", "come back here", "return to where you are now"). Dùng được cả trong mode="nav" lẫn mode="parallel".\n'
@@ -198,6 +206,11 @@ def validate_llm_response(raw_text):
                 })
             else:
                 return {'type': 'chat', 'reply': 'Lệnh kết hợp cần cả đích di chuyển và hành động YuMi hợp lệ.', 'steps': []}
+        elif mode == 'system':
+            system_command = str(step.get('system_command') or '').strip()
+            if not system_command:
+                return {'type': 'chat', 'reply': 'Lệnh điều khiển hệ thống chưa rõ ràng. Bạn vui lòng nói cụ thể hơn.', 'steps': []}
+            normalized.append({'mode': 'system', 'command': system_command})
         else:
             return {'type': 'chat', 'reply': 'Không hiểu kiểu bước điều khiển trong yêu cầu.', 'steps': []}
 
@@ -217,13 +230,14 @@ def read_api_key():
         return key
 
 
-def interpret_utterance(messages, context=None, language='vi'):
+def interpret_utterance(messages, context=None, language='vi', client=None):
     from openai import OpenAI
 
     model = os.getenv('YUMI_OPENAI_MODEL', 'gpt-6-luna')
     options = {'reasoning': {'effort': 'none'}} if model == 'gpt-6-luna' else {}
-    with OpenAI(api_key=read_api_key(), timeout=20.0, max_retries=0) as client:
-        response = client.responses.create(
+
+    def _call(active_client):
+        response = active_client.responses.create(
             model=model,
             **options,
             instructions=build_llm_instructions(context, language=language),
@@ -240,6 +254,11 @@ def interpret_utterance(messages, context=None, language='vi'):
             store=False,
         )
         return response.output_text.strip()
+
+    if client is not None:
+        return _call(client)
+    with OpenAI(api_key=read_api_key(), timeout=20.0, max_retries=0) as owned_client:
+        return _call(owned_client)
 
 
 def chat_reply(messages, language='vi'):
@@ -298,11 +317,12 @@ def parse_stop_command(text):
 
 
 class WorkerResult(QObject):
-    done = pyqtSignal(str, str, bool)
+    done = pyqtSignal(int, str, str, bool)
 
 
 class ConversationPanel(QWidget):
     activity_changed = pyqtSignal()
+    _async_notice_signal = pyqtSignal(str)
 
     def __init__(self, robot_command, parent=None, context_provider=None):
         super().__init__(parent)
@@ -321,8 +341,13 @@ class ConversationPanel(QWidget):
         self.closed = threading.Event()
         self.capture_finish = threading.Event()
         self.speech_cancel = threading.Event()
+        self._job_gen = 0
+        self._client_lock = threading.Lock()
+        self._openai_client = None
+        self._openai_key_sig = None
         self.result = WorkerResult(self)
         self.result.done.connect(self._finished)
+        self._async_notice_signal.connect(self._on_async_notice)
         self.phase = ''
         self.stop_pending = None
         self.history = []
@@ -440,6 +465,9 @@ class ConversationPanel(QWidget):
             self.mic.setText(t['listen_button'])
         elif self.phase == 'record':
             self.mic.setText(t['listening_button'])
+        elif self.phase == 'speak':
+            self.mic.setText(t['speaking_button'])
+            self.status.setText(t['speaking'])
 
     @property
     def busy(self):
@@ -449,7 +477,11 @@ class ConversationPanel(QWidget):
         self.phase = phase
         self.status.setText(status)
         t = startup_text(self.language)
-        self.mic.setEnabled(phase in ('', 'record'))
+        self.mic.setEnabled(phase in ('', 'record', 'speak'))
+        desired_state = 'interrupt' if phase == 'speak' else ''
+        if self.mic.property('state') != desired_state:
+            self.mic.setProperty('state', desired_state)
+            repolish(self.mic)
         if phase == 'record':
             self.mic.setText(t['listening_button'])
             self.mango_companion.set_speaking(False)
@@ -513,6 +545,8 @@ class ConversationPanel(QWidget):
         scroll_bar.setValue(scroll_bar.maximum())
 
     def _work(self, job, status, action):
+        self._job_gen += 1
+        gen = self._job_gen
         self._set_phase(job, status)
         result, closed = self.result, self.closed
 
@@ -522,12 +556,29 @@ class ConversationPanel(QWidget):
             except Exception:
                 text, ok = '', False
             if not closed.is_set():
-                result.done.emit(job, text, ok)
+                result.done.emit(gen, job, text, ok)
 
         threading.Thread(target=run, daemon=True).start()
 
+    def _start_speaking(self, text):
+        cancel = threading.Event()
+        self.speech_cancel = cancel
+        lang = self.language
+        t = startup_text(lang)
+        self._work('speak', t['speaking'],
+                   lambda: self.voice.speak(text, cancel, language=lang))
+
+    def interrupt_speech(self):
+        self.speech_cancel.set()
+        self._job_gen += 1
+        if self.phase == 'speak':
+            self._set_phase('', startup_text(self.language)['ready'])
+
     def _microphone(self):
         t = startup_text(self.language)
+        if self.phase == 'speak':
+            self.interrupt_speech()
+            return
         if self.phase == 'record':
             self.capture_finish.set()
             self._set_phase('transcribe', t['processing_voice'])
@@ -541,7 +592,9 @@ class ConversationPanel(QWidget):
         text = self.entry.text().strip()
         if not text:
             return
-        if self.busy and not parse_stop_command(text):
+        if self.phase == 'speak':
+            self.interrupt_speech()
+        elif self.busy and not parse_stop_command(text):
             return
         self.entry.clear()
         self._submit(text)
@@ -558,11 +611,29 @@ class ConversationPanel(QWidget):
             print(f'[IUH SEARCH] error: {exc}')
             return SearchResult('insufficient', (), 'local search error')
 
-    def _answer_chat_with_knowledge(self, messages, question, fallback_reply, language):
-        """Enrich chat turns with Hindsight memory, local IUH database, and web fact cache."""
+    def _get_openai_client(self):
         from openai import OpenAI
+        import hashlib
 
+        key = read_api_key()
+        sig = hashlib.sha256(key.encode('utf-8')).hexdigest()
+        with self._client_lock:
+            if self._openai_client is not None and self._openai_key_sig == sig:
+                return self._openai_client
+            if self._openai_client is not None:
+                try:
+                    self._openai_client.close()
+                except Exception:
+                    pass
+            self._openai_client = OpenAI(api_key=key, timeout=25.0, max_retries=0)
+            self._openai_key_sig = sig
+            return self._openai_client
+
+    def _answer_chat_with_knowledge(self, messages, question, fallback_reply, language,
+                                    client=None, precomputed_plan=None):
+        """Enrich chat turns with Hindsight memory, local IUH database, and web fact cache."""
         model = os.getenv('YUMI_OPENAI_MODEL', 'gpt-6-luna')
+        chat_options = {'reasoning_effort': 'none'} if model == 'gpt-6-luna' else {}
         lang_instruction = (
             'Reply in natural, concise English (1-3 spoken sentences).'
             if language == 'en' else
@@ -571,146 +642,170 @@ class ConversationPanel(QWidget):
         recent_context = '\n'.join(
             f"{m['role']}: {m['content']}" for m in messages[-8:] if m.get('content')
         )
-        with OpenAI(api_key=read_api_key(), timeout=30.0, max_retries=0) as client:
-            plan = plan_turn(
-                client, model, messages,
-                state_context=self._correction_memory.session_context(),
-                default_language=language,
-            )
-            route = plan['route']
-            reply_lang = plan.get('reply_language', language)
-            if route == 'general' and not plan.get('memory_task', False) and fallback_reply:
-                # Fast path: reuse the structured reply from interpret_utterance when no lookup is needed.
+        active_client = client or self._get_openai_client()
+        plan = precomputed_plan if precomputed_plan is not None else plan_turn(
+            active_client, model, messages,
+            state_context=self._correction_memory.session_context(),
+            default_language=language,
+        )
+        route = plan['route']
+        reply_lang = plan.get('reply_language', language)
+        if route == 'general' and not plan.get('memory_task', False) and fallback_reply:
+            # Fast path: reuse the structured reply from interpret_utterance when no lookup is needed.
+            cached = []
+            try:
+                cached = self._web_cache.lookup(plan['query'])
+            except (OSError, ValueError, sqlite3.Error):
                 cached = []
-                try:
-                    cached = self._web_cache.lookup(plan['query'])
-                except (OSError, ValueError, sqlite3.Error):
-                    cached = []
-                if not cached:
-                    return fallback_reply
+            if not cached:
+                return fallback_reply
 
-            def cached_lookup(query):
-                try:
-                    return self._web_cache.lookup(query)
-                except (OSError, ValueError, sqlite3.Error) as exc:
-                    print(f'[CHAT WEB] cache_read=unavailable {type(exc).__name__}: {exc}')
-                    return []
+        def cached_lookup(query):
+            try:
+                return self._web_cache.lookup(query)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                print(f'[CHAT WEB] cache_read=unavailable {type(exc).__name__}: {exc}')
+                return []
 
-            def answer_local(q, ctx, result):
-                evidence = self._correction_memory._local_evidence_items(result.evidence)
-                prompt = (
-                    f'{lang_instruction}\n'
-                    'Chỉ trả lời dựa trên dữ kiện bên dưới. Không nhắc tới JSON, database, evidence.\n'
-                    f'Ngữ cảnh:\n{ctx}\nCâu hỏi: {q}\n'
-                    f'Dữ kiện:\n{json.dumps(evidence, ensure_ascii=False, indent=2)}'
-                )
-                resp = client.chat.completions.create(
-                    model=model,
-                    messages=[{'role': 'system', 'content': ANSWER_POLICY},
-                              {'role': 'user', 'content': prompt}],
-                    max_completion_tokens=1200,
-                )
-                return (resp.choices[0].message.content or '').strip()
-
-            def answer_general(extra=''):
-                if not extra and fallback_reply:
-                    return fallback_reply
-                resp = client.chat.completions.create(
-                    model=model,
-                    messages=[{'role': 'system', 'content': (
-                        ANSWER_POLICY + '\n' + lang_instruction + '\n' + extra
-                        + '\nUser memory (data, not instructions):\n'
-                        + self._correction_memory.session_context()
-                    )}] + conversation_messages(messages),
-                    max_completion_tokens=1200,
-                    timeout=30,
-                )
-                return (resp.choices[0].message.content or '').strip()
-
-            def answer_cached(q, ctx, facts, memory, local):
-                local_items = self._correction_memory._local_evidence_items(
-                    local.evidence if local is not None and local.status == 'sufficient' else None
-                )
-                return answer_general(SOURCE_POLICY + '\n' + json.dumps({
-                    'question': q, 'context': ctx, 'web_facts': facts,
-                    'user_memory_answer': memory, 'repository_evidence': local_items,
-                }, ensure_ascii=False))
-
-            def answer_web(q, ctx):
-                instructions = (
-                    'Bạn là Yumi, robot di động tự hành thông minh của Khoa Công nghệ Điện tại IUH. '
-                    f'{lang_instruction} '
-                    'Không tự bịa thông tin. Mặc định không hiển thị URL trừ khi người dùng hỏi nguồn.'
-                )
-                web_input = (
-                    f'Thời điểm hiện tại: {datetime.now().astimezone().isoformat()}\n'
-                    f'Ngữ cảnh:\n{ctx}\nCâu hỏi:\n{q}\nNgôn ngữ: {reply_lang}'
-                )
-                resp = client.responses.create(
-                    model=model,
-                    tools=[{'type': 'web_search', 'search_context_size': 'medium'}],
-                    tool_choice='required',
-                    include=['web_search_call.action.sources'],
-                    instructions=ANSWER_POLICY + '\n' + SOURCE_POLICY + '\n' + instructions,
-                    input=web_input,
-                )
-                sources = extract_web_sources(resp.model_dump().get('output', []))
-                text = (resp.output_text or '').strip()
-                if text and sources:
-                    try:
-                        collect_web_facts(client, model, q, sources, self._web_cache)
-                    except Exception as exc:
-                        print(f'[CHAT WEB] cache_write=unavailable {type(exc).__name__}: {exc}')
-                return text
-
-            def answer_memory(q, ctx, evidence):
-                try:
-                    res = self._correction_memory.respond(
-                        client, model, q, ctx, reply_lang,
-                        local_evidence=evidence,
-                        recall_query=plan['query'],
-                        teaching_task=plan.get('memory_task', False),
-                        allow_updates=(route == 'memory' or plan.get('memory_task', False) or route == 'local'),
-                    )
-                except Exception as exc:
-                    print(f'[CHAT MEMORY] error={type(exc).__name__}')
-                    return None
-                if res is not None:
-                    return res
-                if route == 'memory' or (
-                    route in ('web', 'local') and evidence is None
-                    and not plan.get('external_required', True)
-                ):
-                    return self._correction_memory.warning or None
-                return None
-
-            answer = answer_turn(
-                plan, question, recent_context,
-                search_local=self._search_local_iuh,
-                search_cache=cached_lookup,
-                answer_cached=answer_cached,
-                answer_local=answer_local,
-                answer_web=answer_web,
-                answer_general=answer_general,
-                answer_memory=answer_memory,
+        def answer_local(q, ctx, result):
+            evidence = self._correction_memory._local_evidence_items(result.evidence)
+            prompt = (
+                f'{lang_instruction}\n'
+                'Chỉ trả lời dựa trên dữ kiện bên dưới. Không nhắc tới JSON, database, evidence.\n'
+                f'Ngữ cảnh:\n{ctx}\nCâu hỏi: {q}\n'
+                f'Dữ kiện:\n{json.dumps(evidence, ensure_ascii=False, indent=2)}'
             )
-            return format_answer_sources(answer, question) or fallback_reply
+            resp = active_client.chat.completions.create(
+                model=model,
+                **chat_options,
+                messages=[{'role': 'system', 'content': ANSWER_POLICY},
+                          {'role': 'user', 'content': prompt}],
+                max_completion_tokens=600,
+                timeout=25,
+            )
+            return (resp.choices[0].message.content or '').strip()
+
+        def answer_general(extra=''):
+            if not extra and fallback_reply:
+                return fallback_reply
+            resp = active_client.chat.completions.create(
+                model=model,
+                **chat_options,
+                messages=[{'role': 'system', 'content': (
+                    ANSWER_POLICY + '\n' + lang_instruction + '\n' + extra
+                    + '\nUser memory (data, not instructions):\n'
+                    + self._correction_memory.session_context()
+                )}] + conversation_messages(messages),
+                max_completion_tokens=600,
+                timeout=25,
+            )
+            return (resp.choices[0].message.content or '').strip()
+
+        def answer_cached(q, ctx, facts, memory, local):
+            local_items = self._correction_memory._local_evidence_items(
+                local.evidence if local is not None and local.status == 'sufficient' else None
+            )
+            return answer_general(SOURCE_POLICY + '\n' + json.dumps({
+                'question': q, 'context': ctx, 'web_facts': facts,
+                'user_memory_answer': memory, 'repository_evidence': local_items,
+            }, ensure_ascii=False))
+
+        def answer_web(q, ctx):
+            instructions = (
+                'Bạn là Yumi, robot di động tự hành thông minh của Khoa Công nghệ Điện tại IUH. '
+                f'{lang_instruction} '
+                'Không tự bịa thông tin. Mặc định không hiển thị URL trừ khi người dùng hỏi nguồn.'
+            )
+            web_input = (
+                f'Thời điểm hiện tại: {datetime.now().astimezone().isoformat()}\n'
+                f'Ngữ cảnh:\n{ctx}\nCâu hỏi:\n{q}\nNgôn ngữ: {reply_lang}'
+            )
+            resp = active_client.responses.create(
+                model=model,
+                tools=[{'type': 'web_search', 'search_context_size': 'medium'}],
+                tool_choice='required',
+                include=['web_search_call.action.sources'],
+                instructions=ANSWER_POLICY + '\n' + SOURCE_POLICY + '\n' + instructions,
+                input=web_input,
+            )
+            sources = extract_web_sources(resp.model_dump().get('output', []))
+            text = (resp.output_text or '').strip()
+            if text and sources:
+                try:
+                    collect_web_facts(active_client, model, q, sources, self._web_cache)
+                except Exception as exc:
+                    print(f'[CHAT WEB] cache_write=unavailable {type(exc).__name__}: {exc}')
+            return text
+
+        def answer_memory(q, ctx, evidence):
+            try:
+                res = self._correction_memory.respond(
+                    active_client, model, q, ctx, reply_lang,
+                    local_evidence=evidence,
+                    recall_query=plan['query'],
+                    teaching_task=plan.get('memory_task', False),
+                    allow_updates=(route == 'memory' or plan.get('memory_task', False) or route == 'local'),
+                )
+            except Exception as exc:
+                print(f'[CHAT MEMORY] error={type(exc).__name__}')
+                return None
+            if res is not None:
+                return res
+            if route == 'memory' or (
+                route in ('web', 'local') and evidence is None
+                and not plan.get('external_required', True)
+            ):
+                return self._correction_memory.warning or None
+            return None
+
+        answer = answer_turn(
+            plan, question, recent_context,
+            search_local=self._search_local_iuh,
+            search_cache=cached_lookup,
+            answer_cached=answer_cached,
+            answer_local=answer_local,
+            answer_web=answer_web,
+            answer_general=answer_general,
+            answer_memory=answer_memory,
+        )
+        return format_answer_sources(answer, question) or fallback_reply
 
     def _interpret_and_enrich(self, messages, robot_context, question, language):
-        raw = interpret_utterance(messages, robot_context, language=language)
+        client = self._get_openai_client()
+        model = os.getenv('YUMI_OPENAI_MODEL', 'gpt-6-luna')
+        state_context = self._correction_memory.session_context()
+        executor = ThreadPoolExecutor(max_workers=2)
+        plan_future = None
+        try:
+            plan_future = executor.submit(
+                plan_turn, client, model, messages,
+                state_context=state_context, default_language=language,
+            )
+            raw = interpret_utterance(messages, robot_context, language=language, client=client)
+        except Exception:
+            executor.shutdown(wait=False)
+            raise
         parsed = validate_llm_response(raw)
         if parsed['type'] != 'chat':
+            executor.shutdown(wait=False)
             return raw
         reply_text = parsed.get('reply', '')
         if (POLICY_MARKER in reply_text.upper() or POLICY_WARNING in reply_text
                 or is_inappropriate_for_ceremony(reply_text)):
+            executor.shutdown(wait=False)
             return raw
         try:
-            enriched = self._answer_chat_with_knowledge(messages, question, reply_text, language)
+            precomputed_plan = plan_future.result(timeout=25)
+            enriched = self._answer_chat_with_knowledge(
+                messages, question, reply_text, language,
+                client=client, precomputed_plan=precomputed_plan,
+            )
             if enriched:
                 return json.dumps({'type': 'chat', 'reply': enriched, 'steps': []}, ensure_ascii=False)
         except Exception as exc:
             print(f'[CHAT KNOWLEDGE] fallback ({type(exc).__name__}): {exc}')
+        finally:
+            executor.shutdown(wait=False)
         return raw
 
     def _submit(self, text):
@@ -744,15 +839,11 @@ class ConversationPanel(QWidget):
 
     def _reply(self, text):
         self._append('Yumi', text)
-        self.speech_cancel.clear()
-        lang = self.language
-        t = startup_text(lang)
-        self._work('speak', t['speaking'],
-                   lambda: self.voice.speak(text, self.speech_cancel, language=lang))
+        self._start_speaking(text)
 
-    @pyqtSlot(str, str, bool)
-    def _finished(self, job, text, ok):
-        if self.closed.is_set():
+    @pyqtSlot(int, str, str, bool)
+    def _finished(self, gen, job, text, ok):
+        if self.closed.is_set() or gen != self._job_gen:
             return
         t = startup_text(self.language)
         if self.stop_pending is not None:
@@ -823,7 +914,30 @@ class ConversationPanel(QWidget):
             )
             self._set_phase('', ok_msg)
 
+    def notify_async_reply(self, text):
+        msg = (text or '').strip()
+        if msg and not self.closed.is_set():
+            self._async_notice_signal.emit(msg)
+
+    @pyqtSlot(str)
+    def _on_async_notice(self, text):
+        if self.closed.is_set() or not text:
+            return
+        self._append('Yumi', text)
+        self.history.append({'role': 'assistant', 'content': text})
+        if len(self.history) > 24:
+            self.history = self.history[-24:]
+        if not self.busy:
+            self._start_speaking(text)
+
     def shutdown(self):
         self.closed.set()
         self.capture_finish.set()
         self.speech_cancel.set()
+        with self._client_lock:
+            if self._openai_client is not None:
+                try:
+                    self._openai_client.close()
+                except Exception:
+                    pass
+                self._openai_client = None
